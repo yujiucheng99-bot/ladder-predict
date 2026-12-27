@@ -1,0 +1,6 @@
+{
+  "name": "梯子预测",
+  "description": "纯白极简中文界面，支持批量上传截图并自动按时间排序分析蓝三、红三、蓝四、红四概率。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
