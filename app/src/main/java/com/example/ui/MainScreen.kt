@@ -87,13 +87,38 @@ fun MainScreen(viewModel: MainViewModel) {
     var showClearDialog by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
 
-    // 零权限 Android Photo Picker，支持一次批量上传多张截图（最多 100 张/次，可无限次连续投喂）
+    // 主选择器：零权限 Android Photo Picker（安全限制单次最多 50 张，避免部分三星系统超出系统上限异常）
     val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 100)
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 50)
     ) { uris ->
         if (uris.isNotEmpty()) {
             viewModel.processScreenshots(uris)
         }
+    }
+
+    // 备用选择器：零权限系统相册/文件多选（兼容所有三星 One UI / 文件管理器）
+    val fallbackPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.processScreenshots(uris)
+        }
+    }
+
+    fun launchPrimaryPicker() {
+        runCatching {
+            photoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        }.onFailure {
+            runCatching { fallbackPickerLauncher.launch("image/*") }
+                .onFailure { viewModel.reportPickerError() }
+        }
+    }
+
+    fun launchFallbackPicker() {
+        runCatching { fallbackPickerLauncher.launch("image/*") }
+            .onFailure { viewModel.reportPickerError() }
     }
 
     Scaffold(
@@ -161,11 +186,8 @@ fun MainScreen(viewModel: MainViewModel) {
                     processedCount = uiState.processedCount,
                     totalToProcess = uiState.totalToProcess,
                     isCloudAiReady = uiState.cloudAiStatus is CloudAiStatus.Ready,
-                    onUploadClick = {
-                        photoPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    }
+                    onUploadClick = { launchPrimaryPicker() },
+                    onFallbackUploadClick = { launchFallbackPicker() }
                 )
             }
         }
@@ -328,7 +350,7 @@ private fun HeroPredictionCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 28.dp),
+                .padding(horizontal = 20.dp, vertical = 18.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Surface(
@@ -344,11 +366,11 @@ private fun HeroPredictionCard(
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (hasData) accentColor else InkSecondary,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             AnimatedContent(
                 targetState = topPrediction,
@@ -358,23 +380,23 @@ private fun HeroPredictionCard(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     LadderBallBadge(
                         outcome = prediction.outcome,
-                        size = 104.dp
+                        size = 84.dp
                     )
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     Text(
                         text = outcomeLabel(prediction.outcome),
-                        fontSize = 30.sp,
+                        fontSize = 26.sp,
                         fontWeight = FontWeight.Bold,
                         color = InkPrimary
                     )
 
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
 
                     Text(
                         text = prediction.formattedPercent,
-                        fontSize = 48.sp,
+                        fontSize = 42.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = (-1).sp,
                         color = if (hasData) {
@@ -390,7 +412,7 @@ private fun HeroPredictionCard(
             }
 
             if (!hasData) {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = stringResource(R.string.hero_hint_empty),
                     style = MaterialTheme.typography.bodySmall,
@@ -592,14 +614,15 @@ private fun BottomActionArea(
     processedCount: Int,
     totalToProcess: Int,
     isCloudAiReady: Boolean,
-    onUploadClick: () -> Unit
+    onUploadClick: () -> Unit,
+    onFallbackUploadClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(PureWhite)
             .navigationBarsPadding()
-            .padding(top = 8.dp, bottom = 14.dp),
+            .padding(top = 6.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Button(
@@ -614,7 +637,7 @@ private fun BottomActionArea(
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
+                .height(54.dp)
                 .testTag("upload_screenshots_button")
         ) {
             if (isProcessing) {
@@ -653,7 +676,20 @@ private fun BottomActionArea(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        if (!isProcessing) {
+            TextButton(
+                onClick = onFallbackUploadClick,
+                modifier = Modifier.testTag("fallback_picker_button")
+            ) {
+                Text(
+                    text = stringResource(R.string.action_fallback_picker),
+                    fontSize = 12.sp,
+                    color = InkSecondary
+                )
+            }
+        } else {
+            Spacer(modifier = Modifier.height(8.dp))
+        }
 
         if (isCloudAiReady) {
             Text(

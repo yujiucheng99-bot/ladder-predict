@@ -15,6 +15,7 @@ import com.example.domain.CloudAiStatus
 import com.example.domain.FirebaseAiRepository
 import com.example.domain.PredictionEngine
 import com.example.domain.PredictionResult
+import com.example.recognition.LocalScreenshotRecognizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -45,6 +46,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val database = LadderDatabase.getInstance(application)
     private val repository = LadderRepository(database.ladderRecordDao())
     private val aiRepository: AiRepository = FirebaseAiRepository(application)
+    private val localRecognizer = LocalScreenshotRecognizer(application)
 
     private val _uiState = MutableStateFlow(
         MainUiState(cloudAiStatus = aiRepository.getCloudAiStatus())
@@ -64,6 +66,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun reportPickerError() {
+        val app = getApplication<Application>()
+        _uiState.update {
+            it.copy(
+                statusMessage = app.getString(R.string.error_open_picker),
+                isErrorStatus = true
+            )
+        }
+    }
+
     fun processScreenshots(uris: List<Uri>) {
         if (uris.isEmpty() || _uiState.value.isProcessing) return
         val app = getApplication<Application>()
@@ -80,6 +92,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             try {
+                // 优先调用 Gemini 云端多模态视觉识别
                 val aiBatch = aiRepository.extractRecordsFromScreenshots(uris) { processed, total ->
                     _uiState.update { current ->
                         current.copy(
@@ -94,9 +107,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                if (aiBatch.records.isEmpty()) {
+                // 若云端失败或未返回记录，自动用本地 ML Kit + 几何色彩识别器复核（避免因侧载授权/网络/局部裁剪漏检）
+                var usedLocalFallback = false
+                val extractedRecords = if (aiBatch.records.isNotEmpty()) {
+                    aiBatch.records
+                } else {
+                    Log.w(
+                        TAG,
+                        "Cloud AI returned 0 records (err=${aiBatch.lastErrorMessage}); running local recognizer"
+                    )
+                    usedLocalFallback = true
+                    val localReport = localRecognizer.parseBatch(uris) { processed, total ->
+                        _uiState.update { current ->
+                            current.copy(
+                                processedCount = processed,
+                                totalToProcess = total,
+                                statusMessage = app.getString(
+                                    R.string.action_local_processing_progress,
+                                    processed,
+                                    total
+                                )
+                            )
+                        }
+                    }
+                    localReport.records
+                }
+
+                if (extractedRecords.isEmpty()) {
                     val errorMsg = aiBatch.lastErrorMessage
-                    val message = if (!errorMsg.isNullOrBlank()) {
+                    val message = if (usedLocalFallback && !errorMsg.isNullOrBlank()) {
+                        app.getString(R.string.status_batch_none)
+                    } else if (!errorMsg.isNullOrBlank()) {
                         app.getString(R.string.error_ai_prefix, errorMsg)
                     } else {
                         app.getString(R.string.status_batch_none)
@@ -111,7 +152,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                val saveResult = repository.saveBatchDeduplicated(aiBatch.records)
+                val saveResult = repository.saveBatchDeduplicated(extractedRecords)
                 val allSaved = repository.allRecordsChronological.first()
                 val baseline = PredictionEngine.predict(allSaved)
 
@@ -130,7 +171,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                runCloudPredictionAndUpdate(allSaved, baseline, statusPrefix)
+                if (usedLocalFallback) {
+                    _uiState.update {
+                        it.copy(
+                            prediction = baseline,
+                            isProcessing = false,
+                            statusMessage = app.getString(
+                                R.string.status_local_fallback_notice,
+                                statusPrefix
+                            ),
+                            isErrorStatus = false
+                        )
+                    }
+                } else {
+                    runCloudPredictionAndUpdate(allSaved, baseline, statusPrefix)
+                }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Batch AI recognition timed out", e)
                 _uiState.update {
@@ -176,7 +231,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val allSaved = repository.allRecordsChronological.first()
             val baseline = PredictionEngine.predict(allSaved)
             val prefix = app.getString(R.string.status_manual_added, outcome.label, total)
-            _uiState.update { it.copy(isProcessing = true, statusMessage = prefix, isErrorStatus = false) }
+            _uiState.update {
+                it.copy(isProcessing = true, statusMessage = prefix, isErrorStatus = false)
+            }
             runCloudPredictionAndUpdate(allSaved, baseline, prefix)
         }
     }
@@ -197,29 +254,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isErrorStatus = false
                 )
             }
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "AI prediction timed out", e)
-            _uiState.update {
-                it.copy(
-                    prediction = baseline,
-                    isProcessing = false,
-                    statusMessage = app.getString(R.string.error_ai_timeout),
-                    isErrorStatus = true
-                )
-            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "AI prediction failed", e)
+            Log.w(TAG, "AI prediction failed; keeping transparent local model result", e)
             _uiState.update {
                 it.copy(
                     prediction = baseline,
                     isProcessing = false,
-                    statusMessage = app.getString(
-                        R.string.error_ai_prefix,
-                        e.localizedMessage ?: "AI 预测校准失败"
-                    ),
-                    isErrorStatus = true
+                    statusMessage = app.getString(R.string.status_local_calibrated, statusPrefix),
+                    isErrorStatus = false
                 )
             }
         }
@@ -241,6 +285,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun formatNow(millis: Long): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
         return sdf.format(Date(millis))
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        localRecognizer.close()
     }
 
     companion object {

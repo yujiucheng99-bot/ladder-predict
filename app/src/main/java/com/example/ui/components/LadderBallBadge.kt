@@ -14,7 +14,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -29,6 +32,7 @@ import com.example.ui.theme.PureWhite
  * 严格还原梯子游戏开奖图形标记：
  * - 蓝球(单) / 红球(双)
  * - 黑色角标(3或4)位于左上角(红三/蓝四)或右上角(蓝三/红四)
+ * 使用 includeFontPadding = false 确保数字 3/4 与中文 单/双 在圆心绝对居中不偏移。
  */
 @Composable
 fun LadderBallBadge(
@@ -37,12 +41,12 @@ fun LadderBallBadge(
     modifier: Modifier = Modifier
 ) {
     val ballColor = if (outcome.isBlue) BallBlue else BallRed
-    val ballSize = size * 0.84f
-    val badgeSize = size * 0.36f
-    val badgeOffsetX = size * 0.04f
-    val badgeOffsetY = size * 0.02f
+    val ballSize = size * 0.80f
+    val badgeSize = size * 0.40f
+    val badgeOffsetX = size * 0.01f
+    val badgeOffsetY = size * 0.01f
     val mainFontSize = (size.value * 0.34f).sp
-    val badgeFontSize = (size.value * 0.21f).sp
+    val badgeFontSize = (size.value * 0.22f).sp
     val description = stringResource(R.string.cd_ball_badge, outcome.label)
 
     Box(
@@ -61,8 +65,13 @@ fun LadderBallBadge(
             Text(
                 text = outcome.centerChar,
                 color = PureWhite,
-                fontSize = mainFontSize,
-                fontWeight = FontWeight.Bold
+                style = TextStyle(
+                    fontSize = mainFontSize,
+                    lineHeight = mainFontSize,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                )
             )
         }
 
@@ -82,8 +91,13 @@ fun LadderBallBadge(
             Text(
                 text = outcome.ladderCount.toString(),
                 color = PureWhite,
-                fontSize = badgeFontSize,
-                fontWeight = FontWeight.Bold
+                style = TextStyle(
+                    fontSize = badgeFontSize,
+                    lineHeight = badgeFontSize,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                )
             )
         }
     }

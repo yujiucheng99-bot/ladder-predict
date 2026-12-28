@@ -3,7 +3,9 @@ package com.example.domain
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import com.example.data.LadderOutcome
 import com.example.data.LadderRecord
@@ -99,16 +101,16 @@ class FirebaseAiRepository(
             """
             你是一个高精度图形开奖记录识别器，专门解析「梯子游戏」的手机截图。
             请严格遵守以下规则：
-            1. 只识别「开奖结果」历史列表页中的结果卡片（卡片顶部通常左侧为 No.YYYYMMDDXXXX 期号，右侧为 YYYY-MM-DD HH:mm:ss 时间，下方左侧为一个带黑色数字角标的红球或蓝球）。
+            1. 提取「开奖结果」历史列表页中的每一张结果卡片（卡片顶部通常左侧为 No.YYYYMMDDXXXX 期号，右侧为 YYYY-MM-DD HH:mm:ss 时间，下方左侧为一个带黑色数字角标的红球或蓝球）。如果截图是裁剪过的开奖历史列表（哪怕只露出部分期号或时间），也要尽力按从上到下顺序提取每张有效结果球。
             2. 严格忽略以下非结果页面，直接返回空数组 records: []：
-               - 规则说明页（包含“规则说明”“双面玩法”“过关组合”“组合一/二/三/四”）。
-               - 投注盘口页（包含“主盘势”“双面”“终点X梯子”及赔率 1.96/3.92）。
-            3. 图形严格映射规则：
+               - 纯文字规则说明页（包含“规则说明”“双面玩法”“过关组合”“组合一/二/三/四”示例）。
+               - 纯投注盘口页（包含“主盘势”“终点X梯子”“立即投注”及赔率 1.96/3.92，且没有开奖历史卡片列表）。
+            3. 图形严格映射规则（同时参考颜色、文字“单/双”、黑角标位置与黑角标数字 3/4）：
                - BLUE_3（蓝三）：蓝色圆形「单」，黑色数字「3」角标在右上角。
                - RED_3（红三）：红色圆形「双」，黑色数字「3」角标在左上角。
                - BLUE_4（蓝四）：蓝色圆形「单」，黑色数字「4」角标在左上角。
                - RED_4（红四）：红色圆形「双」，黑色数字「4」角标在右上角。
-            4. 逐张检查提供的所有图片，提取每张有效结果卡片的期号、完整日期时间和图形结果，确保不要漏掉卡片，也不要编造不存在的期号或时间。
+            4. 按截图里的从上到下顺序提取所有有效记录，确保不要漏掉卡片，也不要编造不存在的期号；若某个日期时间部分被遮挡，留空字符串即可，但务必保留该条 outcome。
             """.trimIndent()
         )
     }
@@ -332,24 +334,25 @@ class FirebaseAiRepository(
         val root = JSONObject(rawJson)
         val arr = root.optJSONArray("records") ?: return emptyList()
         val output = mutableListOf<LadderRecord>()
+        val fallbackBaseMillis = System.currentTimeMillis() - (arr.length().toLong() * 60_000L)
 
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val issueNoRaw = obj.optString("issueNo").trim().filter { it.isDigit() }
             val dateTimeRaw = obj.optString("dateTime").trim()
-            val outcomeCode = obj.optString("outcome").trim()
+            val outcomeCode = obj.optString("outcome").trim().uppercase(Locale.US)
             val outcome = LadderOutcome.fromCode(outcomeCode) ?: continue
 
             val normalizedDt = normalizeDateTime(dateTimeRaw)
             val timestampMillis = normalizedDt?.second
                 ?: parseTimestampFromIssueNo(issueNoRaw)
-                ?: continue
+                ?: (fallbackBaseMillis + (arr.length() - i) * 60_000L)
             val displayDt = normalizedDt?.first ?: formatTimestamp(timestampMillis)
 
             val recordKey = when {
                 issueNoRaw.isNotEmpty() -> "NO_$issueNoRaw"
-                displayDt.isNotEmpty() -> "DT_$displayDt"
-                else -> "TS_$timestampMillis"
+                normalizedDt != null -> "DT_${normalizedDt.first}"
+                else -> "SEQ_${sourceTag}_${timestampMillis}_$i"
             }
 
             output.add(
@@ -404,53 +407,89 @@ class FirebaseAiRepository(
 
     private fun decodeScaledBitmap(uri: Uri, targetWidth: Int): Bitmap? {
         val resolver = context.contentResolver
-        val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, boundsOptions)
-        } ?: return null
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val source = ImageDecoder.createSource(resolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = false
+                if (info.size.width > MAX_SEND_WIDTH_PX) {
+                    val scale = MAX_SEND_WIDTH_PX.toFloat() / info.size.width
+                    val scaledHeight = max(1, (info.size.height * scale).toInt())
+                    decoder.setTargetSize(MAX_SEND_WIDTH_PX, scaledHeight)
+                }
+            }
+        } else {
+            val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOptions)
+            } ?: return null
 
-        val srcWidth = boundsOptions.outWidth
-        val srcHeight = boundsOptions.outHeight
-        if (srcWidth <= 0 || srcHeight <= 0) return null
+            val srcWidth = boundsOptions.outWidth
+            val srcHeight = boundsOptions.outHeight
+            if (srcWidth <= 0 || srcHeight <= 0) return null
 
-        var sampleSize = 1
-        while (srcWidth / (sampleSize * 2) >= targetWidth) {
-            sampleSize *= 2
+            var sampleSize = 1
+            while (srcWidth / (sampleSize * 2) >= targetWidth) {
+                sampleSize *= 2
+            }
+
+            val decodeOptions = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOptions)
+            } ?: return null
+
+            if (decoded.width > MAX_SEND_WIDTH_PX) {
+                val scale = MAX_SEND_WIDTH_PX.toFloat() / decoded.width
+                val scaledHeight = max(1, (decoded.height * scale).toInt())
+                val resized = Bitmap.createScaledBitmap(decoded, MAX_SEND_WIDTH_PX, scaledHeight, true)
+                if (resized !== decoded) decoded.recycle()
+                resized
+            } else {
+                decoded
+            }
         }
-
-        val decodeOptions = BitmapFactory.Options().apply {
-            inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = resolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOptions)
-        } ?: return null
-
-        if (decoded.width > MAX_SEND_WIDTH_PX) {
-            val scale = MAX_SEND_WIDTH_PX.toFloat() / decoded.width
-            val scaledHeight = max(1, (decoded.height * scale).toInt())
-            val resized = Bitmap.createScaledBitmap(decoded, MAX_SEND_WIDTH_PX, scaledHeight, true)
-            if (resized !== decoded) decoded.recycle()
-            return resized
-        }
-        return decoded
     }
 
     private fun normalizeDateTime(raw: String): Pair<String, Long>? {
-        val match = DATE_TIME_REGEX.find(raw) ?: return null
-        val y = match.groupValues[1]
-        val mo = match.groupValues[2].padStart(2, '0')
-        val d = match.groupValues[3].padStart(2, '0')
-        val h = match.groupValues[4].padStart(2, '0')
-        val mi = match.groupValues[5].padStart(2, '0')
-        val s = match.groupValues[6].ifEmpty { "00" }.padStart(2, '0')
-        val normalized = "$y-$mo-$d $h:$mi:$s"
-        val millis = runCatching {
-            val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-            sdf.isLenient = false
-            sdf.parse(normalized)?.time
-        }.getOrNull() ?: return null
-        return normalized to millis
+        val full = DATE_TIME_REGEX.find(raw)
+        if (full != null) {
+            val y = full.groupValues[1]
+            val mo = full.groupValues[2].padStart(2, '0')
+            val d = full.groupValues[3].padStart(2, '0')
+            val h = full.groupValues[4].padStart(2, '0')
+            val mi = full.groupValues[5].padStart(2, '0')
+            val s = full.groupValues[6].ifEmpty { "00" }.padStart(2, '0')
+            val normalized = "$y-$mo-$d $h:$mi:$s"
+            val millis = runCatching {
+                val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                sdf.isLenient = false
+                sdf.parse(normalized)?.time
+            }.getOrNull() ?: return null
+            return normalized to millis
+        }
+
+        // 支持仅有月-日 时:分(:秒) 或仅 时:分(:秒) 的局部截图时间戳
+        val partial = SHORT_DATE_TIME_REGEX.find(raw)
+        if (partial != null) {
+            val year = SimpleDateFormat("yyyy", Locale.US).format(Date())
+            val mo = partial.groupValues[1].padStart(2, '0')
+            val d = partial.groupValues[2].padStart(2, '0')
+            val h = partial.groupValues[3].padStart(2, '0')
+            val mi = partial.groupValues[4].padStart(2, '0')
+            val s = partial.groupValues[5].ifEmpty { "00" }.padStart(2, '0')
+            val normalized = "$year-$mo-$d $h:$mi:$s"
+            val millis = runCatching {
+                val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                sdf.isLenient = false
+                sdf.parse(normalized)?.time
+            }.getOrNull() ?: return null
+            return normalized to millis
+        }
+
+        return null
     }
 
     private fun parseTimestampFromIssueNo(issueNo: String): Long? {
@@ -483,6 +522,9 @@ class FirebaseAiRepository(
 
         private val DATE_TIME_REGEX = Regex(
             """(20\d{2})\s*[-/.—–]\s*(\d{1,2})\s*[-/.—–]\s*(\d{1,2})\s+(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?"""
+        )
+        private val SHORT_DATE_TIME_REGEX = Regex(
+            """\b(\d{1,2})\s*[-/.]\s*(\d{1,2})\s+(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?"""
         )
         private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
         private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")

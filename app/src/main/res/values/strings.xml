@@ -4,11 +4,13 @@
     <string name="header_memory_empty">尚未载入记录</string>
     <string name="hero_label_top">当前最高概率预测</string>
     <string name="hero_label_waiting">等待上传截图</string>
-    <string name="hero_hint_empty">上传开奖结果截图后，AI 大模型将自动按时间排序并计算概率</string>
+    <string name="hero_hint_empty">上传开奖结果截图后，将自动按时间排序并计算概率</string>
     <string name="badge_highest">最高</string>
     <string name="action_upload_screenshots">批量上传截图</string>
-    <string name="action_processing">AI 正在识别并按时间排序…</string>
-    <string name="action_processing_progress">AI 正在识别 %1$d / %2$d 张截图</string>
+    <string name="action_fallback_picker">无法打开？切换系统相册 / 文件多选</string>
+    <string name="action_processing">正在识别并按时间排序…</string>
+    <string name="action_processing_progress">正在识别 %1$d / %2$d 张截图</string>
+    <string name="action_local_processing_progress">云端不可用，本地识别 %1$d / %2$d 张</string>
     <string name="action_manual_add">手动补录</string>
     <string name="action_clear_memory">清空记忆</string>
     <string name="action_cancel">取消</string>
@@ -16,14 +18,16 @@
     <string name="dialog_clear_title">清空全部历史记忆？</string>
     <string name="dialog_clear_message">清空后已保存的 %1$d 期开奖记录将被移除，概率将重置为 25.0%% 基准值。</string>
     <string name="dialog_manual_title">快速补录最新一期</string>
-    <string name="dialog_manual_hint">点击对应图形即可写入本地记忆库并触发 AI 重新校准概率</string>
+    <string name="dialog_manual_hint">点击对应图形即可写入本地记忆库并重新计算概率</string>
     <string name="status_batch_added">新增 %1$d 期，去重 %2$d 期（累计记忆 %3$d 期）</string>
     <string name="status_batch_updated">更新 %1$d 期（累计记忆 %2$d 期）</string>
     <string name="status_batch_none">未检测到有效开奖记录，请上传含期号、时间与彩球的开奖结果截图</string>
     <string name="status_manual_added">已补录「%1$s」（累计记忆 %2$d 期）</string>
     <string name="status_ai_calibrated">AI 分析完成：%1$s</string>
+    <string name="status_local_calibrated">%1$s（已由本地离线记忆模型计算，云端暂不可用）</string>
+    <string name="status_local_fallback_notice">%1$s（云端 AI 授权/网络不可用，已切换本地识别与统计）</string>
     <string name="status_memory_cleared">已清空全部历史记忆</string>
-    <string name="status_cloud_ai_ready">已连接 Gemini 云端视觉大模型与无限本地记忆库</string>
+    <string name="status_cloud_ai_ready">支持 Gemini 云端识别与本地无限记忆双引擎</string>
     <string name="status_rng_disclaimer">基于随机开奖机制，概率分布仅供参考</string>
     <string name="status_latest_time">最新时间：%1$s</string>
     <string name="outcome_blue_3">蓝三</string>
@@ -35,6 +39,7 @@
     <string name="cd_clear_memory_button">清空本地记忆库</string>
     <string name="cd_upload_screenshots_button">批量选择并上传截图</string>
     <string name="error_read_image">部分图片读取失败，请重试</string>
+    <string name="error_open_picker">无法打开系统相册，请点击下方「切换系统相册 / 文件多选」</string>
     <string name="error_ai_timeout">云端 AI 响应超时，请稍后重试</string>
     <string name="error_ai_prefix">AI 分析失败：%1$s</string>
 </resources>
