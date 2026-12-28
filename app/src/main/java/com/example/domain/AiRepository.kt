@@ -322,11 +322,9 @@ class FirebaseAiRepository(
             )
         }
         val top = probabilities.maxBy { it.percentTenths }
-        PredictionResult(
+        statisticalBaseline.copy(
             probabilities = probabilities,
-            topPrediction = top,
-            totalRecords = statisticalBaseline.totalRecords,
-            latestDateTime = statisticalBaseline.latestDateTime
+            topPrediction = top
         )
     }
 

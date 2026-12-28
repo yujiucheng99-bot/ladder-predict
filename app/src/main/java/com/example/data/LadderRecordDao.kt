@@ -26,6 +26,9 @@ interface LadderRecordDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(record: LadderRecord)
 
+    @Query("DELETE FROM ladder_records WHERE recordKey = :recordKey")
+    suspend fun deleteByKey(recordKey: String)
+
     @Query("DELETE FROM ladder_records")
     suspend fun deleteAll()
 }

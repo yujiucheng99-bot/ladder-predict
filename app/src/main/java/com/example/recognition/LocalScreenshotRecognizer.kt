@@ -278,7 +278,7 @@ class LocalScreenshotRecognizer(private val context: Context) {
             }
         }
 
-        val minBallPixels = max(180, (width * height * 0.03f).toInt())
+        val minBallPixels = max(160, (width * height * 0.015f).toInt())
         val isBlue: Boolean
         val cx: Float
         val cy: Float
@@ -313,7 +313,7 @@ class LocalScreenshotRecognizer(private val context: Context) {
             val rowOffset = y * width
             for (x in searchLeft..searchRight) {
                 Color.colorToHSV(pixels[rowOffset + x], hsv)
-                if (hsv[2] <= 0.30f && hsv[1] <= 0.40f) {
+                if (hsv[2] <= 0.30f && hsv[1] <= 0.65f) {
                     if (x < cx) leftDarkCount++ else rightDarkCount++
                 }
             }

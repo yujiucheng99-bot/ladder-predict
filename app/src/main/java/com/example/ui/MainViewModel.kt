@@ -6,12 +6,15 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
+import com.example.ai.LlmBackendMode
+import com.example.ai.ModelSource
+import com.example.ai.OnDeviceLlmManager
+import com.example.ai.OnDeviceLlmState
 import com.example.data.LadderDatabase
 import com.example.data.LadderOutcome
 import com.example.data.LadderRecord
 import com.example.data.LadderRepository
 import com.example.domain.AiRepository
-import com.example.domain.CloudAiStatus
 import com.example.domain.FirebaseAiRepository
 import com.example.domain.PredictionEngine
 import com.example.domain.PredictionResult
@@ -31,14 +34,28 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+enum class AppTab {
+    PREDICT,
+    HISTORY,
+    LOCAL_AI
+}
+
+enum class ActiveEngine {
+    LOCAL_ADAPTIVE,
+    CLOUD_GEMINI
+}
+
 data class MainUiState(
+    val activeTab: AppTab = AppTab.PREDICT,
     val prediction: PredictionResult = PredictionEngine.predict(emptyList()),
+    val recordsNewestFirst: List<LadderRecord> = emptyList(),
+    val activeEngine: ActiveEngine = ActiveEngine.LOCAL_ADAPTIVE,
+    val lastCloudError: String? = null,
     val isProcessing: Boolean = false,
     val processedCount: Int = 0,
     val totalToProcess: Int = 0,
     val statusMessage: String? = null,
-    val isErrorStatus: Boolean = false,
-    val cloudAiStatus: CloudAiStatus = CloudAiStatus.Ready
+    val isErrorStatus: Boolean = false
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -47,23 +64,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = LadderRepository(database.ladderRecordDao())
     private val aiRepository: AiRepository = FirebaseAiRepository(application)
     private val localRecognizer = LocalScreenshotRecognizer(application)
+    private val onDeviceLlm = OnDeviceLlmManager(application)
 
-    private val _uiState = MutableStateFlow(
-        MainUiState(cloudAiStatus = aiRepository.getCloudAiStatus())
-    )
+    private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+    val llmState: StateFlow<OnDeviceLlmState> = onDeviceLlm.state
 
     init {
         viewModelScope.launch {
             repository.allRecordsChronological
-                .map { records -> PredictionEngine.predict(records) }
+                .map { records ->
+                    val predictionResult = PredictionEngine.predict(records)
+                    val newestFirst = records.sortedWith(
+                        compareByDescending<LadderRecord> { it.timestampMillis }
+                            .thenByDescending { it.issueNo }
+                    )
+                    predictionResult to newestFirst
+                }
                 .flowOn(Dispatchers.Default)
-                .collect { predictionResult ->
+                .collect { (predictionResult, newestFirst) ->
                     _uiState.update { current ->
-                        current.copy(prediction = predictionResult)
+                        current.copy(
+                            prediction = predictionResult,
+                            recordsNewestFirst = newestFirst
+                        )
                     }
                 }
         }
+    }
+
+    fun selectTab(tab: AppTab) {
+        _uiState.update { it.copy(activeTab = tab) }
     }
 
     fun reportPickerError() {
@@ -107,15 +138,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // 若云端失败或未返回记录，自动用本地 ML Kit + 几何色彩识别器复核（避免因侧载授权/网络/局部裁剪漏检）
+                var cloudError: String? = aiBatch.lastErrorMessage
                 var usedLocalFallback = false
+
                 val extractedRecords = if (aiBatch.records.isNotEmpty()) {
                     aiBatch.records
                 } else {
-                    Log.w(
-                        TAG,
-                        "Cloud AI returned 0 records (err=${aiBatch.lastErrorMessage}); running local recognizer"
-                    )
+                    Log.w(TAG, "Cloud returned 0 records (err=$cloudError); running local recognizer")
                     usedLocalFallback = true
                     val localReport = localRecognizer.parseBatch(uris) { processed, total ->
                         _uiState.update { current ->
@@ -134,18 +163,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 if (extractedRecords.isEmpty()) {
-                    val errorMsg = aiBatch.lastErrorMessage
-                    val message = if (usedLocalFallback && !errorMsg.isNullOrBlank()) {
-                        app.getString(R.string.status_batch_none)
-                    } else if (!errorMsg.isNullOrBlank()) {
-                        app.getString(R.string.error_ai_prefix, errorMsg)
-                    } else {
-                        app.getString(R.string.status_batch_none)
-                    }
                     _uiState.update {
                         it.copy(
                             isProcessing = false,
-                            statusMessage = message,
+                            activeEngine = ActiveEngine.LOCAL_ADAPTIVE,
+                            lastCloudError = cloudError,
+                            statusMessage = app.getString(R.string.status_batch_none, uris.size),
                             isErrorStatus = true
                         )
                     }
@@ -175,6 +198,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             prediction = baseline,
+                            activeEngine = ActiveEngine.LOCAL_ADAPTIVE,
+                            lastCloudError = cloudError,
                             isProcessing = false,
                             statusMessage = app.getString(
                                 R.string.status_local_fallback_notice,
@@ -187,10 +212,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     runCloudPredictionAndUpdate(allSaved, baseline, statusPrefix)
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Batch AI recognition timed out", e)
+                Log.e(TAG, "Batch recognition timed out", e)
                 _uiState.update {
                     it.copy(
                         isProcessing = false,
+                        activeEngine = ActiveEngine.LOCAL_ADAPTIVE,
+                        lastCloudError = "云端请求超时",
                         statusMessage = app.getString(R.string.error_ai_timeout),
                         isErrorStatus = true
                     )
@@ -198,10 +225,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Batch AI recognition failed", e)
+                Log.e(TAG, "Batch recognition failed", e)
                 _uiState.update {
                     it.copy(
                         isProcessing = false,
+                        activeEngine = ActiveEngine.LOCAL_ADAPTIVE,
+                        lastCloudError = e.localizedMessage,
                         statusMessage = app.getString(
                             R.string.error_ai_prefix,
                             e.localizedMessage ?: app.getString(R.string.error_read_image)
@@ -213,16 +242,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addManualOutcome(outcome: LadderOutcome) {
+    fun addManualOutcome(outcome: LadderOutcome, issueNoInput: String, dateTimeInput: String) {
         val app = getApplication<Application>()
         viewModelScope.launch {
+            val trimmedIssue = issueNoInput.trim().filter { it.isDigit() }
             val now = System.currentTimeMillis()
-            val formattedTime = formatNow(now)
+            val parsedMillis = parseManualDateTime(dateTimeInput.trim())
+                ?: (_uiState.value.prediction.latestRecord?.timestampMillis?.plus(60_000L))
+                ?: now
+            val formattedTime = formatTime(parsedMillis)
+            val recordKey = if (trimmedIssue.isNotEmpty()) {
+                "NO_$trimmedIssue"
+            } else {
+                "MANUAL_$parsedMillis"
+            }
+
             val record = LadderRecord(
-                recordKey = "MANUAL_$now",
-                issueNo = "",
+                recordKey = recordKey,
+                issueNo = trimmedIssue,
                 dateTimeText = formattedTime,
-                timestampMillis = now,
+                timestampMillis = parsedMillis,
                 outcomeCode = outcome.code,
                 sourceTag = "手动补录",
                 createdAtMillis = now
@@ -238,6 +277,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun retryCloudPrediction() {
+        if (_uiState.value.isProcessing) return
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            val allSaved = repository.allRecordsChronological.first()
+            if (allSaved.isEmpty()) return@launch
+            val baseline = PredictionEngine.predict(allSaved)
+            val prefix = app.getString(R.string.header_memory_count, allSaved.size)
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    statusMessage = app.getString(R.string.action_processing),
+                    isErrorStatus = false
+                )
+            }
+            runCloudPredictionAndUpdate(allSaved, baseline, prefix)
+        }
+    }
+
+    fun deleteRecord(recordKey: String) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            repository.deleteRecord(recordKey)
+            _uiState.update {
+                it.copy(
+                    activeEngine = ActiveEngine.LOCAL_ADAPTIVE,
+                    statusMessage = app.getString(R.string.status_record_deleted),
+                    isErrorStatus = false
+                )
+            }
+        }
+    }
+
     private suspend fun runCloudPredictionAndUpdate(
         allSaved: List<LadderRecord>,
         baseline: PredictionResult,
@@ -249,6 +321,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     prediction = aiPrediction,
+                    activeEngine = ActiveEngine.CLOUD_GEMINI,
+                    lastCloudError = null,
                     isProcessing = false,
                     statusMessage = app.getString(R.string.status_ai_calibrated, statusPrefix),
                     isErrorStatus = false
@@ -257,10 +331,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "AI prediction failed; keeping transparent local model result", e)
+            Log.w(TAG, "Cloud AI prediction unavailable; using local adaptive sequence model", e)
             _uiState.update {
                 it.copy(
                     prediction = baseline,
+                    activeEngine = ActiveEngine.LOCAL_ADAPTIVE,
+                    lastCloudError = e.localizedMessage ?: "云端 AI 暂不可用（可能为 App Check 或网络限制）",
                     isProcessing = false,
                     statusMessage = app.getString(R.string.status_local_calibrated, statusPrefix),
                     isErrorStatus = false
@@ -275,6 +351,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.clearAll()
             _uiState.update {
                 it.copy(
+                    activeEngine = ActiveEngine.LOCAL_ADAPTIVE,
+                    lastCloudError = null,
                     statusMessage = app.getString(R.string.status_memory_cleared),
                     isErrorStatus = false
                 )
@@ -282,14 +360,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun formatNow(millis: Long): String {
+    private fun parseManualDateTime(input: String): Long? {
+        if (input.isBlank()) return null
+        return runCatching {
+            val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            sdf.isLenient = false
+            sdf.parse(input)?.time
+        }.getOrNull()
+    }
+
+    private fun formatTime(millis: Long): String {
         val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
         return sdf.format(Date(millis))
+    }
+
+    fun downloadQwenModel(source: ModelSource) {
+        onDeviceLlm.downloadQwenModel(source)
+    }
+
+    fun importLocalModel(uri: Uri) {
+        onDeviceLlm.importLocalModel(uri)
+    }
+
+    fun setPreferredLlmBackend(mode: LlmBackendMode) {
+        onDeviceLlm.setPreferredBackend(mode)
+    }
+
+    fun reloadLocalModel() {
+        onDeviceLlm.reloadExistingModel()
+    }
+
+    fun deleteLocalModel() {
+        onDeviceLlm.deleteModel()
+    }
+
+    fun cancelLlmTransferOrGeneration() {
+        onDeviceLlm.cancelTransferOrGeneration()
+    }
+
+    fun analyzeWithLocalLlm() {
+        val current = _uiState.value
+        onDeviceLlm.analyzePrediction(current.prediction, current.recordsNewestFirst)
+    }
+
+    fun askLocalLlm(question: String) {
+        val current = _uiState.value
+        onDeviceLlm.askCustomQuestion(question, current.prediction, current.recordsNewestFirst)
     }
 
     override fun onCleared() {
         super.onCleared()
         localRecognizer.close()
+        onDeviceLlm.close()
     }
 
     companion object {

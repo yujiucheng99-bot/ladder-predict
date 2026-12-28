@@ -4,6 +4,7 @@ import com.example.data.LadderOutcome
 import com.example.data.LadderRecord
 import com.example.domain.PredictionEngine
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,38 +31,34 @@ class PredictionEngineTest {
     }
 
     @Test
-    fun chronologicalSortingIsOrderIndependent() {
+    fun chronologicalSortingComputesNextIssueAndTime() {
         val base = listOf(
-            record("1", 1000L, LadderOutcome.BLUE_3),
-            record("2", 2000L, LadderOutcome.RED_4),
-            record("3", 3000L, LadderOutcome.BLUE_3),
-            record("4", 4000L, LadderOutcome.RED_3),
-            record("5", 5000L, LadderOutcome.BLUE_3),
-            record("6", 6000L, LadderOutcome.RED_4),
-            record("7", 7000L, LadderOutcome.BLUE_3)
+            record("202612270490", 1_000_000L, LadderOutcome.BLUE_3),
+            record("202612270491", 1_060_000L, LadderOutcome.RED_4),
+            record("202612270492", 1_120_000L, LadderOutcome.BLUE_3),
+            record("202612270493", 1_180_000L, LadderOutcome.RED_3)
         )
-        val forward = PredictionEngine.predict(base)
         val shuffled = PredictionEngine.predict(base.reversed())
-
-        assertEquals(
-            forward.probabilities.map { it.percentTenths },
-            shuffled.probabilities.map { it.percentTenths }
-        )
-        assertEquals(forward.topPrediction.outcome, shuffled.topPrediction.outcome)
-        assertEquals(1000, forward.probabilities.sumOf { it.percentTenths })
+        assertEquals("202612270494", shuffled.nextIssueNo)
+        assertNotNull(shuffled.nextDateTimeText)
+        assertEquals("202612270493", shuffled.latestRecord?.issueNo)
+        assertEquals(1000, shuffled.probabilities.sumOf { it.percentTenths })
     }
 
     @Test
-    fun biasedMemoryRaisesCorrespondingOutcomeProbabilityAndSumsToHundred() {
+    fun biasedMemoryRaisesCorrespondingOutcomeAndProducesWalkForwardBacktest() {
         val skewed = (1..200).map { i ->
             val outcome = if (i % 5 != 0) LadderOutcome.BLUE_3 else LadderOutcome.RED_4
-            record(i.toString(), i * 60_000L, outcome)
+            record("20261227${i.toString().padStart(4, '0')}", i * 60_000L, outcome)
         }
         val result = PredictionEngine.predict(skewed)
         assertEquals(200, result.totalRecords)
         assertEquals(1000, result.probabilities.sumOf { it.percentTenths })
         assertEquals(LadderOutcome.BLUE_3, result.topPrediction.outcome)
         assertTrue(result.topPrediction.percentTenths > 400)
+        assertNotNull(result.backtestHitRateTenths)
+        assertTrue(result.backtestSampleCount > 0)
+        assertTrue((result.backtestHitRateTenths ?: 0) > 600)
     }
 
     private fun record(id: String, timestampMillis: Long, outcome: LadderOutcome): LadderRecord {

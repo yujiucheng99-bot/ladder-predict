@@ -51,6 +51,10 @@ class LadderRepository(
         return dao.getAllKeys().size
     }
 
+    suspend fun deleteRecord(recordKey: String) {
+        dao.deleteByKey(recordKey)
+    }
+
     suspend fun clearAll() {
         dao.deleteAll()
     }
