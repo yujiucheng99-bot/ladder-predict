@@ -134,7 +134,7 @@ class LocalScreenshotRecognizer(private val context: Context) {
         if (anchors.isEmpty()) return emptyList()
 
         val results = mutableListOf<LadderRecord>()
-        val scanMaxX = (bitmap.width * 0.36f).toInt().coerceIn(80, bitmap.width)
+        val scanMaxX = (bitmap.width * 0.45f).toInt().coerceIn(80, bitmap.width)
 
         for (i in anchors.indices) {
             val anchor = anchors[i]
@@ -412,7 +412,7 @@ class LocalScreenshotRecognizer(private val context: Context) {
         private val ISSUE_REGEX = Regex("""N[oO0]\.?\s*(\d{10,14})""")
         private val PLAIN_ISSUE_REGEX = Regex("""\b(20\d{10,12})\b""")
         private val DATE_TIME_REGEX = Regex(
-            """(20\d{2})\s*[-/.—–]\s*(\d{1,2})\s*[-/.—–]\s*(\d{1,2})\s+(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?"""
+            """(20\d{2})\s*[-/.—–年]\s*(\d{1,2})\s*[-/.—–月]\s*(\d{1,2})\s*日?\s*(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?"""
         )
     }
 }

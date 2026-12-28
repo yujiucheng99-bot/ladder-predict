@@ -37,11 +37,13 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -100,6 +102,7 @@ import com.example.ui.theme.TrackBackground
 fun MainScreen(viewModel: MainViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val llmState by viewModel.llmState.collectAsStateWithLifecycle()
+    val brainSnapshot by viewModel.brainSnapshot.collectAsStateWithLifecycle()
     var showClearDialog by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
     var showAiInfoDialog by remember { mutableStateOf(false) }
@@ -220,9 +223,9 @@ fun MainScreen(viewModel: MainViewModel) {
                         icon = {
                             Icon(
                                 imageVector = if (uiState.activeTab == AppTab.LOCAL_AI) {
-                                    Icons.Rounded.Memory
+                                    Icons.Rounded.Psychology
                                 } else {
-                                    Icons.Outlined.Memory
+                                    Icons.Outlined.Psychology
                                 },
                                 contentDescription = stringResource(R.string.tab_local_ai)
                             )
@@ -258,7 +261,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 TopHeaderBar(
                     totalRecords = uiState.prediction.totalRecords,
                     activeEngine = uiState.activeEngine,
-                    isLocalLlmReady = llmState.isReadyForInference,
+                    brainLevel = brainSnapshot.level,
                     onEngineClick = { showAiInfoDialog = true },
                     onManualAddClick = { showManualDialog = true },
                     onClearClick = { showClearDialog = true }
@@ -286,6 +289,13 @@ fun MainScreen(viewModel: MainViewModel) {
 
                     AppTab.LOCAL_AI -> {
                         LocalAiTab(
+                            brainSnapshot = brainSnapshot,
+                            isBrainTraining = uiState.isBrainTraining,
+                            brainTrainEpochCurrent = uiState.brainTrainEpochCurrent,
+                            brainTrainEpochTotal = uiState.brainTrainEpochTotal,
+                            brainTrainLiveLoss = uiState.brainTrainLiveLoss,
+                            onTrainBrain = { viewModel.trainNeuralBrain(it) },
+                            onResetBrain = { viewModel.resetNeuralBrain() },
                             llmState = llmState,
                             totalRecords = uiState.prediction.totalRecords,
                             onDownloadModel = { viewModel.downloadQwenModel(it) },
@@ -371,11 +381,15 @@ fun MainScreen(viewModel: MainViewModel) {
     if (showAiInfoDialog) {
         AiStatusDialog(
             activeEngine = uiState.activeEngine,
+            useNeuralPrediction = uiState.useNeuralPrediction,
+            brainLevel = brainSnapshot.level,
+            brainEpochs = brainSnapshot.totalTrainedEpochs,
             isLocalLlmReady = llmState.isReadyForInference,
             localLlmName = llmState.modelFileName,
             prediction = uiState.prediction,
             lastCloudError = uiState.lastCloudError,
             isProcessing = uiState.isProcessing,
+            onToggleNeural = { viewModel.togglePredictionEngine(it) },
             onRetryCloud = {
                 showAiInfoDialog = false
                 viewModel.retryCloudPrediction()
@@ -451,13 +465,12 @@ private fun PredictTabContent(
 private fun TopHeaderBar(
     totalRecords: Int,
     activeEngine: ActiveEngine,
-    isLocalLlmReady: Boolean,
+    brainLevel: Int,
     onEngineClick: () -> Unit,
     onManualAddClick: () -> Unit,
     onClearClick: () -> Unit
 ) {
-    val isCloud = activeEngine == ActiveEngine.CLOUD_GEMINI
-    val highlightChip = isCloud || isLocalLlmReady
+    val highlightChip = activeEngine == ActiveEngine.CLOUD_GEMINI || activeEngine == ActiveEngine.NEURAL_BRAIN
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -482,10 +495,10 @@ private fun TopHeaderBar(
                 modifier = Modifier.testTag("ai_status_chip")
             ) {
                 Text(
-                    text = when {
-                        isCloud -> stringResource(R.string.engine_cloud_gemini)
-                        isLocalLlmReady -> stringResource(R.string.engine_local_llm)
-                        else -> stringResource(R.string.engine_local_ai)
+                    text = when (activeEngine) {
+                        ActiveEngine.CLOUD_GEMINI -> stringResource(R.string.engine_cloud_gemini)
+                        ActiveEngine.NEURAL_BRAIN -> stringResource(R.string.engine_neural_brain, brainLevel)
+                        ActiveEngine.LOCAL_ADAPTIVE -> stringResource(R.string.engine_local_ai)
                     },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -971,18 +984,22 @@ private fun BottomActionArea(
 @Composable
 private fun AiStatusDialog(
     activeEngine: ActiveEngine,
+    useNeuralPrediction: Boolean,
+    brainLevel: Int,
+    brainEpochs: Int,
     isLocalLlmReady: Boolean,
     localLlmName: String?,
     prediction: PredictionResult,
     lastCloudError: String?,
     isProcessing: Boolean,
+    onToggleNeural: (Boolean) -> Unit,
     onRetryCloud: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val engineName = when {
-        activeEngine == ActiveEngine.CLOUD_GEMINI -> stringResource(R.string.engine_cloud_gemini)
-        isLocalLlmReady -> stringResource(R.string.engine_local_llm)
-        else -> stringResource(R.string.engine_local_ai)
+    val engineName = when (activeEngine) {
+        ActiveEngine.CLOUD_GEMINI -> stringResource(R.string.engine_cloud_gemini)
+        ActiveEngine.NEURAL_BRAIN -> stringResource(R.string.engine_neural_brain, brainLevel)
+        ActiveEngine.LOCAL_ADAPTIVE -> stringResource(R.string.engine_local_ai)
     }
 
     AlertDialog(
@@ -1003,10 +1020,39 @@ private fun AiStatusDialog(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
+                    text = "内置 GRU 神经网络：Lv.$brainLevel（累计训练 $brainEpochs 轮，权重持久化保存在手机）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BallBlue
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = { onToggleNeural(true) },
+                        modifier = Modifier.testTag("switch_neural_button")
+                    ) {
+                        Text(
+                            text = if (useNeuralPrediction) "✓ 神经AI预测" else "切到神经AI",
+                            color = if (useNeuralPrediction) BallBlue else InkSecondary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                    }
+                    TextButton(
+                        onClick = { onToggleNeural(false) },
+                        modifier = Modifier.testTag("switch_stat_button")
+                    ) {
+                        Text(
+                            text = if (!useNeuralPrediction) "✓ 统计基线" else "切到统计基线",
+                            color = if (!useNeuralPrediction) BallBlue else InkSecondary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+                Text(
                     text = if (isLocalLlmReady) {
-                        "手机离线大模型：已就绪（${localLlmName ?: "Qwen3-0.6B"}）"
+                        "可选对话大模型：已就绪（${localLlmName ?: "Qwen3-0.6B"}）"
                     } else {
-                        "手机离线大模型：未加载（可在底部「本地AI」页下载或导入）"
+                        "可选对话大模型：未下载（可在「AI大脑」页按需安装）"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (isLocalLlmReady) BallBlue else InkSecondary

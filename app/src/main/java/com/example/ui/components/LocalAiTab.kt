@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.ai.LlmBackendMode
 import com.example.ai.ModelSource
+import com.example.ai.NeuralBrainSnapshot
 import com.example.ai.OnDeviceLlmManager
 import com.example.ai.OnDeviceLlmState
 import com.example.ai.OnDeviceModelPhase
@@ -77,6 +78,13 @@ import com.example.ui.theme.TrackBackground
 
 @Composable
 fun LocalAiTab(
+    brainSnapshot: NeuralBrainSnapshot,
+    isBrainTraining: Boolean,
+    brainTrainEpochCurrent: Int,
+    brainTrainEpochTotal: Int,
+    brainTrainLiveLoss: Float?,
+    onTrainBrain: (Int) -> Unit,
+    onResetBrain: () -> Unit,
     llmState: OnDeviceLlmState,
     totalRecords: Int,
     onDownloadModel: (ModelSource) -> Unit,
@@ -99,6 +107,29 @@ fun LocalAiTab(
     ) {
         Spacer(modifier = Modifier.height(4.dp))
 
+        // 1. 内置免下载、可自主训练成长的专属 GRU 神经 AI 大脑
+        NeuralBrainCard(
+            snapshot = brainSnapshot,
+            totalRecords = totalRecords,
+            isTraining = isBrainTraining,
+            trainEpochCurrent = brainTrainEpochCurrent,
+            trainEpochTotal = brainTrainEpochTotal,
+            liveLoss = brainTrainLiveLoss,
+            onTrainClick = onTrainBrain,
+            onResetClick = onResetBrain
+        )
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Text(
+            text = stringResource(R.string.local_ai_section_optional),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = InkSecondary,
+            modifier = Modifier.padding(horizontal = 4.dp)
+        )
+
+        // 2. 可选：Qwen3-0.6B 手机端离线对话大模型
         ModelStatusCard(
             llmState = llmState,
             onSelectBackend = onSelectBackend,
