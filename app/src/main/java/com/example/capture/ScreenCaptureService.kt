@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -39,7 +40,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
@@ -66,14 +67,25 @@ data class LiveCaptureState(
     val lastUpdateMillis: Long = 0L
 )
 
+private data class RawFrame(
+    val bitmap: Bitmap,
+    val signature: IntArray
+)
+
+private data class EncodedFrame(
+    val jpegBytes: ByteArray,
+    val signature: IntArray
+)
+
 /**
- * 高速防漏帧 3 级流水线实时屏幕读取服务（遵守 Android 14~17 与 Google Play 规范）：
- * - Stage 1（独立捕获线程 + 事件监听）：ImageReader(maxImages=4) + OnImageAvailableListener，
- *   以 ~11fps 捕获滑动关键帧（16×16 感知差分 + 最低 90ms 门控），绝不阻塞等待 OCR 或训练。
- * - Stage 2（双并发 OCR 消费队列）：有界缓冲队列（最高 28 帧）+ 2 个独立 LocalScreenshotRecognizer
- *   并发解析，去掉原 800ms 硬冷却，快速翻页时也能逐帧吃进并自动去重写入记忆库。
- * - Stage 3（异步防抖 AI 训练与悬浮窗更新）：新记录先毫秒级刷新预测与悬浮窗，
- *   后台防抖批处理触发 15 脑并行增量学习，彻底避免训练卡住抓屏。
+ * 旗舰满载 60fps 滚动实时抓屏 4 级流水线（v3 极限性能版）：
+ * - Stage 1（60fps 原生分辨率捕获）：最高 1440px 全清宽度 + ImageReader(maxImages=10)
+ *   + acquireNextImage 逐帧排空，16ms 门控（最高 ~60fps），零等待静止画面。
+ * - Stage 2（双线程高速压缩缓冲）：把原始帧即时压缩为高画质 JPEG(Q88) 存入最多 240 帧环形缓冲池
+ *   （体积缩小 ~60 倍，可完整缓冲 >4 秒 60fps 极速甩屏而不触发 OOM）。
+ * - Stage 3（多核最高 6 并发 OCR + 加强纵向去模糊）：动态 2~6 个独立 LocalScreenshotRecognizer
+ *   并行解码解析，并仅在真正识别出记录后写入“已读签名”防漏帧。
+ * - Stage 4（异步防抖 15 脑并行学习）：不阻塞抓屏与识别，实时刷新悬浮预测窗。
  */
 class ScreenCaptureService : Service() {
 
@@ -86,6 +98,7 @@ class ScreenCaptureService : Service() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
+    private val encoderJobs = mutableListOf<Job>()
     private val workerJobs = mutableListOf<Job>()
     private var trainerJob: Job? = null
 
@@ -94,21 +107,31 @@ class ScreenCaptureService : Service() {
     private lateinit var ensembleManager: NeuralEnsembleManager
     private lateinit var floatingOverlay: FloatingPredictionOverlay
 
-    private var frameQueue: Channel<Bitmap>? = null
+    private val rawLock = Any()
+    private val rawHandoffQueue = ArrayDeque<RawFrame>()
+    private var rawHandoffCapacity = 8
+    private val rawAvailableSignal = Channel<Unit>(capacity = Channel.CONFLATED)
+
+    private val encodedLock = Any()
+    private val encodedRingQueue = ArrayDeque<EncodedFrame>()
+    private var encodedQueueCapacity = 240
+    private val encodedAvailableSignal = Channel<Unit>(capacity = Channel.CONFLATED)
+
     private val trainingSignal = Channel<Unit>(capacity = Channel.CONFLATED)
 
-    private val queuedFrames = AtomicInteger(0)
     private val processedFrames = AtomicInteger(0)
     private val sessionAddedCounter = AtomicInteger(0)
     private val pendingTrainNewCount = AtomicInteger(0)
 
     private val recentSigLock = Any()
-    private val recentSignatures = ArrayDeque<IntArray>(MAX_RECENT_SIGS)
+    private val recentSuccessSignatures = ArrayDeque<IntArray>(MAX_RECENT_SIGS)
     @Volatile private var lastEnqueuedSignature: IntArray? = null
     @Volatile private var lastEnqueueTimeMillis = 0L
     @Volatile private var blackFrameStreak = 0
     @Volatile private var overlayDismissedByUser = false
     @Volatile private var lastEmptyNoticeMillis = 0L
+    @Volatile private var isProjectionRunning = false
+    @Volatile private var activeTargetWidth = 1440
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -121,7 +144,8 @@ class ScreenCaptureService : Service() {
         super.onCreate()
         val db = LadderDatabase.getInstance(applicationContext)
         repository = LadderRepository(db.ladderRecordDao())
-        repeat(OCR_WORKER_COUNT) {
+        val workerCount = computeWorkerCount()
+        repeat(workerCount) {
             recognizers.add(LocalScreenshotRecognizer(applicationContext))
         }
         ensembleManager = NeuralEnsembleManager(applicationContext.filesDir)
@@ -161,8 +185,7 @@ class ScreenCaptureService : Service() {
             return START_NOT_STICKY
         }
 
-        // Android 14+ 要求：必须在 getMediaProjection 之前先进入 mediaProjection 前台服务状态
-        val initialNotification = buildNotification("高速防漏帧引擎已启动…", 0, null, 0)
+        val initialNotification = buildNotification("60fps 旗舰滚动引擎已启动…", 0, null, 0)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -180,7 +203,24 @@ class ScreenCaptureService : Service() {
     private fun startProjection(resultCode: Int, data: Intent) {
         stopProjectionResources()
 
-        val thread = HandlerThread("LadderCaptureThread").apply { start() }
+        val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+        activeTargetWidth = when {
+            maxHeapMb >= 512L -> 1440
+            maxHeapMb >= 384L -> 1200
+            else -> 1080
+        }
+        rawHandoffCapacity = when {
+            maxHeapMb >= 512L -> 10
+            maxHeapMb >= 384L -> 8
+            else -> 6
+        }
+        encodedQueueCapacity = when {
+            maxHeapMb >= 512L -> 240
+            maxHeapMb >= 384L -> 160
+            else -> 100
+        }
+
+        val thread = HandlerThread("LadderCapture60fpsThread").apply { start() }
         captureThread = thread
         val handler = Handler(thread.looper)
         captureHandler = handler
@@ -198,36 +238,29 @@ class ScreenCaptureService : Service() {
         mediaProjection = projection
         projection.registerCallback(projectionCallback, handler)
 
-        val queueCap = computeAdaptiveQueueCapacity()
-        val queue = Channel<Bitmap>(
-            capacity = queueCap,
-            onBufferOverflow = BufferOverflow.DROP_OLDEST,
-            onUndeliveredElement = { dropped ->
-                queuedFrames.decrementAndGet().coerceAtLeast(0)
-                if (!dropped.isRecycled) dropped.recycle()
-            }
-        )
-        frameQueue = queue
-
-        queuedFrames.set(0)
+        clearQueues()
         processedFrames.set(0)
         sessionAddedCounter.set(0)
         pendingTrainNewCount.set(0)
         lastEnqueuedSignature = null
         lastEnqueueTimeMillis = 0L
-        synchronized(recentSigLock) { recentSignatures.clear() }
+        synchronized(recentSigLock) { recentSuccessSignatures.clear() }
         blackFrameStreak = 0
         overlayDismissedByUser = false
+        isProjectionRunning = true
 
-        val (captureW, captureH, density) = computeCaptureGeometry()
-        val reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 4)
+        val (captureW, captureH, density) = computeCaptureGeometry(activeTargetWidth)
+        val reader = runCatching {
+            ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 10)
+        }.getOrElse {
+            ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 6)
+        }
         imageReader = reader
 
-        // 事件驱动：目标应用一有新渲染帧立即触发快速差分与入队，不丢滑动中间帧
-        reader.setOnImageAvailableListener({ r -> onNewImageAvailable(r, queue) }, handler)
+        reader.setOnImageAvailableListener({ r -> drainIncomingImages(r) }, handler)
 
         virtualDisplay = projection.createVirtualDisplay(
-            "LadderLiveCapture",
+            "LadderLiveCapture60fps",
             captureW,
             captureH,
             density,
@@ -239,52 +272,63 @@ class ScreenCaptureService : Service() {
 
         _state.value = LiveCaptureState(
             isCapturing = true,
-            statusText = "高速防漏帧监听中（可快速翻页，自动排队全量识别）…",
+            statusText = "${captureW}px · 60fps 满载监听中（${encodedQueueCapacity} 帧缓冲 · ${recognizers.size} 并发 OCR）",
             lastUpdateMillis = System.currentTimeMillis()
         )
 
         refreshOverlayFromMemory("等待识别…")
-        startPipelineWorkers(queue)
+        startPipelineWorkers()
     }
 
-    private fun onNewImageAvailable(reader: ImageReader, queue: Channel<Bitmap>) {
-        val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
-        var copiedBitmap: Bitmap? = null
-        try {
-            val nowMs = System.currentTimeMillis()
-            // 极速门控：最多 ~11 fps 采样关键帧，避免静止动画空转
-            if (nowMs - lastEnqueueTimeMillis < MIN_ENQUEUE_INTERVAL_MS) {
-                return
-            }
-            val plane = image.planes.firstOrNull() ?: return
-            val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * image.width
-            val paddedWidth = image.width + rowPadding / pixelStride
+    private fun drainIncomingImages(reader: ImageReader) {
+        if (!isProjectionRunning) return
+        while (true) {
+            val image = runCatching { reader.acquireNextImage() }.getOrNull() ?: break
+            var copiedBitmap: Bitmap? = null
+            var shouldSkip = false
+            try {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastEnqueueTimeMillis < MIN_ENQUEUE_INTERVAL_MS) {
+                    shouldSkip = true
+                } else {
+                    val plane = image.planes.firstOrNull()
+                    if (plane == null) {
+                        shouldSkip = true
+                    } else {
+                        val buffer = plane.buffer
+                        val pixelStride = plane.pixelStride
+                        val rowStride = plane.rowStride
+                        val rowPadding = rowStride - pixelStride * image.width
+                        val paddedWidth = image.width + rowPadding / pixelStride
 
-            val raw = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
-            raw.copyPixelsFromBuffer(buffer)
-            copiedBitmap = if (paddedWidth != image.width) {
-                val cropped = Bitmap.createBitmap(raw, 0, 0, image.width, image.height)
-                raw.recycle()
-                cropped
-            } else {
-                raw
+                        val raw = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
+                        raw.copyPixelsFromBuffer(buffer)
+                        copiedBitmap = if (paddedWidth != image.width) {
+                            val cropped = Bitmap.createBitmap(raw, 0, 0, image.width, image.height)
+                            raw.recycle()
+                            cropped
+                        } else {
+                            raw
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Frame copy failed", e)
+            } finally {
+                runCatching { image.close() }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Frame copy failed", e)
-            return
-        } finally {
-            runCatching { image.close() }
+
+            if (shouldSkip || copiedBitmap == null) continue
+            enqueueRawFrame(copiedBitmap)
         }
+    }
 
-        val frame = copiedBitmap ?: return
+    private fun enqueueRawFrame(frame: Bitmap) {
         val avgLuma = computeAverageLuminance(frame)
         if (avgLuma < 3.0) {
             frame.recycle()
             blackFrameStreak++
-            if (blackFrameStreak >= 3) {
+            if (blackFrameStreak >= 4) {
                 _state.update {
                     it.copy(
                         statusText = "当前画面为黑屏（目标应用可能开启了防截屏保护 FLAG_SECURE）",
@@ -292,7 +336,7 @@ class ScreenCaptureService : Service() {
                         lastUpdateMillis = System.currentTimeMillis()
                     )
                 }
-                updateNotification("检测到黑屏/防截屏保护，暂停识别", _state.value.sessionAddedCount, _state.value.lastCapturedIssue, 0)
+                updateNotification("检测到黑屏/防截屏保护，暂停识别", sessionAddedCounter.get(), _state.value.lastCapturedIssue, 0)
             }
             return
         }
@@ -300,128 +344,137 @@ class ScreenCaptureService : Service() {
 
         val sig = computeFrameSignature(frame)
         val prev = lastEnqueuedSignature
-        // 灵敏的 16×16 差分阈值（1.9），轻微滑动即可捕获下一批卡片
         if (prev != null && signatureDiff(prev, sig) < SCROLL_DIFF_THRESHOLD) {
             frame.recycle()
             return
         }
 
-        // 与最近刚处理的几帧完全相同（用户略微上下回拉）则跳过，节省队列容量
-        val isRecentRepeat = synchronized(recentSigLock) {
-            recentSignatures.any { signatureDiff(it, sig) < DUPLICATE_SIG_THRESHOLD }
+        // 仅跳过与“已成功解析出卡片”完全一致的回拉重复帧；模糊失败帧绝不污染去重表
+        val matchesParsedScreen = synchronized(recentSigLock) {
+            recentSuccessSignatures.any { signatureDiff(it, sig) < DUPLICATE_SIG_THRESHOLD }
         }
-        if (isRecentRepeat) {
+        if (matchesParsedScreen) {
             frame.recycle()
             return
         }
 
         lastEnqueuedSignature = sig
         lastEnqueueTimeMillis = System.currentTimeMillis()
-        synchronized(recentSigLock) {
-            if (recentSignatures.size >= MAX_RECENT_SIGS) recentSignatures.removeFirst()
-            recentSignatures.addLast(sig)
-        }
 
-        val sent = queue.trySend(frame)
-        if (sent.isSuccess) {
-            val qCount = queuedFrames.incrementAndGet()
-            _state.update {
-                it.copy(
-                    pendingFrameCount = qCount,
-                    isBlackFrameWarning = false
-                )
+        synchronized(rawLock) {
+            while (rawHandoffQueue.size >= rawHandoffCapacity) {
+                val dropped = rawHandoffQueue.removeFirst()
+                if (!dropped.bitmap.isRecycled) dropped.bitmap.recycle()
             }
-        } else {
-            if (!frame.isRecycled) frame.recycle()
+            rawHandoffQueue.addLast(RawFrame(frame, sig))
+        }
+        rawAvailableSignal.trySend(Unit)
+    }
+
+    private fun pollRawFrame(): Pair<RawFrame?, Int> {
+        synchronized(rawLock) {
+            val next = if (rawHandoffQueue.isNotEmpty()) rawHandoffQueue.removeFirst() else null
+            return next to rawHandoffQueue.size
         }
     }
 
-    private fun startPipelineWorkers(queue: Channel<Bitmap>) {
-        // Stage 2: 双并发 OCR 消费者（零人工冷却，全速排空滑动帧队列）
+    private fun pollEncodedFrame(): Pair<EncodedFrame?, Int> {
+        synchronized(encodedLock) {
+            val next = if (encodedRingQueue.isNotEmpty()) encodedRingQueue.removeFirst() else null
+            return next to encodedRingQueue.size
+        }
+    }
+
+    private fun totalPendingCount(): Int {
+        val rawN = synchronized(rawLock) { rawHandoffQueue.size }
+        val encN = synchronized(encodedLock) { encodedRingQueue.size }
+        return rawN + encN
+    }
+
+    private fun clearQueues() {
+        synchronized(rawLock) {
+            while (rawHandoffQueue.isNotEmpty()) {
+                val f = rawHandoffQueue.removeFirst()
+                if (!f.bitmap.isRecycled) f.bitmap.recycle()
+            }
+        }
+        synchronized(encodedLock) {
+            encodedRingQueue.clear()
+        }
+    }
+
+    private fun startPipelineWorkers() {
+        // Stage 2: 双并发高速 JPEG 压缩线程（瞬间释放原始 ARGB 内存，让缓冲池扩至 240 帧）
+        encoderJobs.clear()
+        repeat(ENCODER_WORKER_COUNT) {
+            val job = serviceScope.launch {
+                val baos = ByteArrayOutputStream(256 * 1024)
+                while (isActive) {
+                    val (rawItem, rawRem) = pollRawFrame()
+                    if (rawItem == null) {
+                        rawAvailableSignal.receive()
+                        continue
+                    }
+                    if (rawRem > 0) {
+                        rawAvailableSignal.trySend(Unit)
+                    }
+                    try {
+                        baos.reset()
+                        rawItem.bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
+                        val bytes = baos.toByteArray()
+                        val encPending: Int
+                        synchronized(encodedLock) {
+                            while (encodedRingQueue.size >= encodedQueueCapacity) {
+                                encodedRingQueue.removeFirst()
+                            }
+                            encodedRingQueue.addLast(EncodedFrame(bytes, rawItem.signature))
+                            encPending = encodedRingQueue.size
+                        }
+                        encodedAvailableSignal.trySend(Unit)
+                        _state.update {
+                            it.copy(
+                                pendingFrameCount = encPending + rawRem,
+                                isBlackFrameWarning = false
+                            )
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Frame encode failed", e)
+                    } finally {
+                        if (!rawItem.bitmap.isRecycled) rawItem.bitmap.recycle()
+                    }
+                }
+            }
+            encoderJobs.add(job)
+        }
+
+        // Stage 3: 多核动态 2~6 并发 OCR 消费者（加强纵向去模糊 + 形近数字容错）
         workerJobs.clear()
         recognizers.forEachIndexed { workerIdx, workerRecognizer ->
             val job = serviceScope.launch {
-                for (frame in queue) {
-                    val remaining = queuedFrames.decrementAndGet().coerceAtLeast(0)
-                    try {
-                        val records = workerRecognizer.parseBitmap(frame, "实时抓屏")
-                        val scanned = processedFrames.incrementAndGet()
-                        if (records.isEmpty()) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmptyNoticeMillis > 1200L) {
-                                lastEmptyNoticeMillis = now
-                                _state.update {
-                                    it.copy(
-                                        pendingFrameCount = remaining,
-                                        processedFrameCount = scanned,
-                                        isBlackFrameWarning = false,
-                                        statusText = if (it.sessionAddedCount > 0) {
-                                            "高速监听中（已扫 $scanned 帧 · 待解析 $remaining 帧）"
-                                        } else {
-                                            "高速监听中…未检测到开奖卡片（请停留在开奖结果页）"
-                                        }
-                                    )
-                                }
-                            }
-                            continue
-                        }
-
-                        val saveResult = repository.saveBatchDeduplicated(records)
-                        if (saveResult.addedCount > 0) {
-                            val newTotalAdded = sessionAddedCounter.addAndGet(saveResult.addedCount)
-                            val latest = records.maxWithOrNull(
-                                compareBy<LadderRecord> { it.timestampMillis }.thenBy { it.issueNo }
-                            )
-                            val latestIssue = latest?.issueNo?.takeIf { it.isNotBlank() }
-                            val latestTime = latest?.dateTimeText
-                            val latestOutcome = latest?.outcome?.label
-
-                            val accumulated = pendingTrainNewCount.addAndGet(saveResult.addedCount)
-                            trainingSignal.trySend(Unit)
-
-                            _state.update {
-                                it.copy(
-                                    statusText = "高速捕获新增 ${saveResult.addedCount} 期（累计 $newTotalAdded 期 · 队列 $remaining 帧）",
-                                    sessionAddedCount = newTotalAdded,
-                                    pendingFrameCount = remaining,
-                                    processedFrameCount = scanned,
-                                    lastCapturedIssue = latestIssue,
-                                    lastCapturedTime = latestTime,
-                                    lastCapturedOutcome = latestOutcome,
-                                    isBlackFrameWarning = false,
-                                    lastUpdateMillis = System.currentTimeMillis()
-                                )
-                            }
-                            if (accumulated >= 12 || remaining == 0) {
-                                updateNotification("已自动捕获 $newTotalAdded 期", newTotalAdded, latestIssue, remaining)
-                            }
-                        } else {
-                            _state.update {
-                                it.copy(
-                                    pendingFrameCount = remaining,
-                                    processedFrameCount = scanned,
-                                    isBlackFrameWarning = false
-                                )
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "OCR worker #$workerIdx failed", e)
-                    } finally {
-                        if (!frame.isRecycled) frame.recycle()
+                while (isActive) {
+                    val (item, encRem) = pollEncodedFrame()
+                    if (item == null) {
+                        encodedAvailableSignal.receive()
+                        continue
                     }
+                    if (encRem > 0) {
+                        encodedAvailableSignal.trySend(Unit)
+                    }
+                    val bitmap = runCatching {
+                        BitmapFactory.decodeByteArray(item.jpegBytes, 0, item.jpegBytes.size)
+                    }.getOrNull() ?: continue
+                    processDecodedFrame(workerIdx, workerRecognizer, bitmap, item.signature)
                 }
             }
             workerJobs.add(job)
         }
 
-        // Stage 3: 异步防抖训练与悬浮窗实时刷新器（绝不阻塞抓屏或 OCR）
+        // Stage 4: 异步防抖 15 脑并行学习与悬浮预测窗刷新
         trainerJob = serviceScope.launch {
             while (isActive) {
                 trainingSignal.receive()
-                // 先即时刷新悬浮窗预测，用户翻页时零延迟看到最新数字
                 updateOverlayFast()
 
-                // 若用户仍在快速连续翻页，短暂合并一批数据后再统一训练，避免反复 IO
                 var waited = 0L
                 while (waited < TRAIN_DEBOUNCE_MS && pendingTrainNewCount.get() < TRAIN_BATCH_THRESHOLD) {
                     delay(120L)
@@ -437,7 +490,6 @@ class ScreenCaptureService : Service() {
                         compareBy<LadderRecord> { it.timestampMillis }.thenBy { it.issueNo }
                     )
                     ensembleManager.evaluateIncomingLatest(latest)
-                    // 轻量 4 轮并行增量微调，不拖慢前台滑动
                     ensembleManager.trainAllParallel(allSaved, epochs = LIVE_TRAIN_EPOCHS)
                     val pred = ensembleManager.predictWithEnsemble(allSaved)
                     if (!overlayDismissedByUser) {
@@ -448,13 +500,100 @@ class ScreenCaptureService : Service() {
                         )
                     }
                     updateNotification(
-                        "AI 已消化学习 ${_state.value.sessionAddedCount} 期",
-                        _state.value.sessionAddedCount,
+                        "AI 已消化学习 ${sessionAddedCounter.get()} 期",
+                        sessionAddedCounter.get(),
                         latest?.issueNo?.takeIf { it.isNotBlank() },
-                        queuedFrames.get().coerceAtLeast(0)
+                        totalPendingCount()
                     )
                 }
             }
+        }
+    }
+
+    private suspend fun processDecodedFrame(
+        workerIdx: Int,
+        workerRecognizer: LocalScreenshotRecognizer,
+        frame: Bitmap,
+        sig: IntArray
+    ) {
+        try {
+            val records = workerRecognizer.parseBitmap(
+                bitmap = frame,
+                sourceTag = "实时抓屏",
+                enableMotionRetry = true
+            )
+            val scanned = processedFrames.incrementAndGet()
+            val remaining = totalPendingCount()
+            if (records.isEmpty()) {
+                val now = System.currentTimeMillis()
+                if (now - lastEmptyNoticeMillis > 800L) {
+                    lastEmptyNoticeMillis = now
+                    _state.update {
+                        it.copy(
+                            pendingFrameCount = remaining,
+                            processedFrameCount = scanned,
+                            isBlackFrameWarning = false,
+                            statusText = if (it.sessionAddedCount > 0) {
+                                "60fps 滚动监听中（已扫 $scanned 帧 · 缓冲 $remaining 帧）"
+                            } else {
+                                "60fps 满载监听中…已启用加强纵向去模糊识别"
+                            }
+                        )
+                    }
+                }
+                return
+            }
+
+            // 仅在真正成功识别出有效开奖记录后，才写入“已成功签名”缓存
+            synchronized(recentSigLock) {
+                if (recentSuccessSignatures.size >= MAX_RECENT_SIGS) {
+                    recentSuccessSignatures.removeFirst()
+                }
+                recentSuccessSignatures.addLast(sig)
+            }
+
+            val saveResult = repository.saveBatchDeduplicated(records)
+            if (saveResult.addedCount > 0) {
+                val newTotalAdded = sessionAddedCounter.addAndGet(saveResult.addedCount)
+                val latest = records.maxWithOrNull(
+                    compareBy<LadderRecord> { it.timestampMillis }.thenBy { it.issueNo }
+                )
+                val latestIssue = latest?.issueNo?.takeIf { it.isNotBlank() }
+                val latestTime = latest?.dateTimeText
+                val latestOutcome = latest?.outcome?.label
+
+                val accumulated = pendingTrainNewCount.addAndGet(saveResult.addedCount)
+                trainingSignal.trySend(Unit)
+
+                _state.update {
+                    it.copy(
+                        statusText = "60fps 捕获新增 ${saveResult.addedCount} 期（累计 $newTotalAdded 期 · 缓冲 $remaining 帧）",
+                        sessionAddedCount = newTotalAdded,
+                        pendingFrameCount = remaining,
+                        processedFrameCount = scanned,
+                        lastCapturedIssue = latestIssue,
+                        lastCapturedTime = latestTime,
+                        lastCapturedOutcome = latestOutcome,
+                        isBlackFrameWarning = false,
+                        lastUpdateMillis = System.currentTimeMillis()
+                    )
+                }
+                if (accumulated >= 12 || remaining == 0) {
+                    updateNotification("已自动捕获 $newTotalAdded 期", newTotalAdded, latestIssue, remaining)
+                }
+            } else {
+                _state.update {
+                    it.copy(
+                        pendingFrameCount = remaining,
+                        processedFrameCount = scanned,
+                        isBlackFrameWarning = false
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "OCR worker #$workerIdx failed", e)
+        } finally {
+            if (!frame.isRecycled) frame.recycle()
         }
     }
 
@@ -466,7 +605,7 @@ class ScreenCaptureService : Service() {
         floatingOverlay.update(
             prediction = pred,
             brainLevel = ensembleManager.primaryBrain.getSnapshot().level,
-            statusHint = "排队解析 ${queuedFrames.get().coerceAtLeast(0)} 帧"
+            statusHint = "缓冲 ${totalPendingCount()} 帧"
         )
     }
 
@@ -480,16 +619,18 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun computeAdaptiveQueueCapacity(): Int {
+    private fun computeWorkerCount(): Int {
+        val cores = Runtime.getRuntime().availableProcessors()
         val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
         return when {
-            maxHeapMb >= 512L -> 28
-            maxHeapMb >= 256L -> 20
-            else -> 12
+            cores >= 8 && maxHeapMb >= 512L -> 6
+            cores >= 6 -> 4
+            cores >= 4 -> 3
+            else -> 2
         }
     }
 
-    private fun computeCaptureGeometry(): Triple<Int, Int, Int> {
+    private fun computeCaptureGeometry(targetWidth: Int): Triple<Int, Int, Int> {
         val wm = getSystemService(WindowManager::class.java)
         val (srcW, srcH, density) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = wm.currentWindowMetrics.bounds
@@ -502,8 +643,7 @@ class ScreenCaptureService : Service() {
             displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.getRealMetrics(dm)
             Triple(dm.widthPixels.coerceAtLeast(360), dm.heightPixels.coerceAtLeast(640), dm.densityDpi.coerceAtLeast(160))
         }
-        val targetW = 860
-        val scale = if (srcW > targetW) targetW.toFloat() / srcW else 1f
+        val scale = if (srcW > targetWidth) targetWidth.toFloat() / srcW else 1f
         val dstW = max(2, ((srcW * scale).toInt() / 2) * 2)
         val dstH = max(2, ((srcH * scale).toInt() / 2) * 2)
         return Triple(dstW, dstH, density)
@@ -555,7 +695,7 @@ class ScreenCaptureService : Service() {
                 "实时屏幕数据学习",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "显示高速防漏帧读取状态，并提供一键停止按钮"
+                description = "显示 60fps 旗舰滚动抓屏识别状态，并提供一键停止按钮"
             }
             nm.createNotificationChannel(channel)
         }
@@ -584,9 +724,9 @@ class ScreenCaptureService : Service() {
         )
 
         val title = when {
-            addedCount > 0 && latestIssue != null -> "梯子预测 · 高速学习（最新 No.$latestIssue）"
-            pendingQueue > 0 -> "梯子预测 · 高速队列解析中（$pendingQueue 帧）"
-            else -> "梯子预测 · 高速防漏帧读取中"
+            addedCount > 0 && latestIssue != null -> "梯子预测 · 60fps 学习（最新 No.$latestIssue）"
+            pendingQueue > 0 -> "梯子预测 · 60fps 缓冲解析中（$pendingQueue 帧）"
+            else -> "梯子预测 · 60fps 1440P 极速读取中"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -605,13 +745,15 @@ class ScreenCaptureService : Service() {
     }
 
     private fun stopProjectionResources() {
+        isProjectionRunning = false
         runCatching { imageReader?.setOnImageAvailableListener(null, null) }
-        frameQueue?.close()
-        frameQueue = null
+        encoderJobs.forEach { it.cancel() }
+        encoderJobs.clear()
         workerJobs.forEach { it.cancel() }
         workerJobs.clear()
         trainerJob?.cancel()
         trainerJob = null
+        clearQueues()
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
@@ -624,7 +766,6 @@ class ScreenCaptureService : Service() {
         captureThread?.quitSafely()
         captureThread = null
         captureHandler = null
-        queuedFrames.set(0)
     }
 
     private fun stopCaptureAndSelf(reason: String) {
@@ -660,13 +801,14 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "ladder_live_capture_channel"
         private const val NOTIFICATION_ID = 20261
 
-        private const val OCR_WORKER_COUNT = 2
-        private const val MIN_ENQUEUE_INTERVAL_MS = 90L   // 最高 ~11fps 关键帧采样
-        private const val SCROLL_DIFF_THRESHOLD = 1.9     // 灵敏 16×16 滚动触发阈值
-        private const val DUPLICATE_SIG_THRESHOLD = 1.2   // 避免上下微晃重复入队
-        private const val MAX_RECENT_SIGS = 8
-        private const val TRAIN_DEBOUNCE_MS = 600L        // 翻页停顿 0.6s 统一微调 AI
-        private const val TRAIN_BATCH_THRESHOLD = 20      // 持续翻页满 20 期也立即微调一批
+        private const val ENCODER_WORKER_COUNT = 2
+        private const val JPEG_QUALITY = 88
+        private const val MIN_ENQUEUE_INTERVAL_MS = 16L   // 最高 ~60fps 原生满帧采样
+        private const val SCROLL_DIFF_THRESHOLD = 1.4     // 超灵敏 16×16 滑动差分阈值
+        private const val DUPLICATE_SIG_THRESHOLD = 1.0   // 仅对“已成功解析”帧做精确去重
+        private const val MAX_RECENT_SIGS = 24
+        private const val TRAIN_DEBOUNCE_MS = 600L
+        private const val TRAIN_BATCH_THRESHOLD = 20
         private const val LIVE_TRAIN_EPOCHS = 4
 
         const val ACTION_START = "com.example.capture.START"

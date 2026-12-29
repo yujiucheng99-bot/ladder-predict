@@ -95,16 +95,77 @@ class LocalScreenshotRecognizer(private val context: Context) {
 
     /**
      * 供实时屏幕读取服务（MediaProjection）直接复用，对单帧 Bitmap 执行 OCR 与彩球识别。
+     * 当 enableMotionRetry=true（滑动抓帧模式）时：
+     * - 允许轻微纵向拉伸与低饱和度彩球（兼容滑动动态模糊）
+     * - 若原帧识别为 0 条，自动执行「1D 纵向去模糊锐化」二次 OCR，大幅提升滑动中命中率。
      * 调用方负责管理传入 bitmap 的回收生命周期。
      */
-    suspend fun parseBitmap(bitmap: Bitmap, sourceTag: String): List<LadderRecord> =
-        withContext(Dispatchers.Default) {
-            if (bitmap.isRecycled || bitmap.width <= 16 || bitmap.height <= 16) {
-                return@withContext emptyList()
-            }
-            val visionText = recognizeText(bitmap)
-            extractRecordsFromBitmap(bitmap, visionText, sourceTag)
+    suspend fun parseBitmap(
+        bitmap: Bitmap,
+        sourceTag: String,
+        enableMotionRetry: Boolean = false
+    ): List<LadderRecord> = withContext(Dispatchers.Default) {
+        if (bitmap.isRecycled || bitmap.width <= 16 || bitmap.height <= 16) {
+            return@withContext emptyList()
         }
+        val visionText = recognizeText(bitmap)
+        val firstPass = extractRecordsFromBitmap(
+            bitmap = bitmap,
+            visionText = visionText,
+            sourceTag = sourceTag,
+            motionMode = enableMotionRetry
+        )
+        if (firstPass.isNotEmpty() || !enableMotionRetry) {
+            return@withContext firstPass
+        }
+
+        // 二次补救：针对竖直滑动产生的动态拖影执行 1D 纵向锐化反卷积后重新 OCR
+        val sharpened = createVerticalDeblurBitmap(bitmap) ?: return@withContext emptyList()
+        try {
+            val retryText = recognizeText(sharpened)
+            extractRecordsFromBitmap(
+                bitmap = sharpened,
+                visionText = retryText,
+                sourceTag = sourceTag,
+                motionMode = true
+            )
+        } finally {
+            if (!sharpened.isRecycled) sharpened.recycle()
+        }
+    }
+
+    /**
+     * 加强 1D 纵向去模糊锐化核：out = clamp(2.4 * cur - 0.7 * (top + bottom))
+     * 专用于恢复快速上下甩屏时被拖糊的横笔数字与彩球边缘。
+     */
+    private fun createVerticalDeblurBitmap(src: Bitmap): Bitmap? {
+        val w = src.width
+        val h = src.height
+        if (w < 8 || h < 8) return null
+        return runCatching {
+            val pixels = IntArray(w * h)
+            src.getPixels(pixels, 0, w, 0, 0, w, h)
+            val out = IntArray(w * h)
+            System.arraycopy(pixels, 0, out, 0, w)
+            System.arraycopy(pixels, (h - 1) * w, out, (h - 1) * w, w)
+            for (y in 1 until h - 1) {
+                val row = y * w
+                val upRow = (y - 1) * w
+                val dnRow = (y + 1) * w
+                for (x in 0 until w) {
+                    val c = pixels[row + x]
+                    val u = pixels[upRow + x]
+                    val d = pixels[dnRow + x]
+
+                    val r = ((Color.red(c) * 240 - (Color.red(u) + Color.red(d)) * 70) / 100).coerceIn(0, 255)
+                    val g = ((Color.green(c) * 240 - (Color.green(u) + Color.green(d)) * 70) / 100).coerceIn(0, 255)
+                    val b = ((Color.blue(c) * 240 - (Color.blue(u) + Color.blue(d)) * 70) / 100).coerceIn(0, 255)
+                    out[row + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+        }.getOrNull()
+    }
 
     private suspend fun parseSingle(uri: Uri, batchIndex: Int): List<LadderRecord> {
         val isVideo = MediaSliceHelper.isVideoUri(context, uri)
@@ -149,14 +210,17 @@ class LocalScreenshotRecognizer(private val context: Context) {
     private fun extractRecordsFromBitmap(
         bitmap: Bitmap,
         visionText: Text,
-        sourceTag: String
+        sourceTag: String,
+        motionMode: Boolean = false
     ): List<LadderRecord> {
         val lines = visionText.textBlocks.flatMap { it.lines }
         if (lines.isEmpty()) return emptyList()
 
         val allText = visionText.text
         val hasTimestampAnywhere = DATE_TIME_REGEX.containsMatchIn(allText)
-        val hasIssueAnywhere = ISSUE_REGEX.containsMatchIn(allText) || PLAIN_ISSUE_REGEX.containsMatchIn(allText)
+        val hasIssueAnywhere = ISSUE_REGEX.containsMatchIn(allText) ||
+            PLAIN_ISSUE_REGEX.containsMatchIn(allText) ||
+            (motionMode && FUZZY_ISSUE_REGEX.containsMatchIn(allText))
         if (!hasTimestampAnywhere && !hasIssueAnywhere) return emptyList()
 
         val anchors = buildCardAnchors(lines, bitmap.height)
@@ -200,7 +264,8 @@ class LocalScreenshotRecognizer(private val context: Context) {
                         bitmap = bitmap,
                         roi = horizontalRoi,
                         allLines = lines,
-                        compactMode = true
+                        compactMode = true,
+                        motionMode = motionMode
                     )
                 }
             }
@@ -221,7 +286,8 @@ class LocalScreenshotRecognizer(private val context: Context) {
                         bitmap = bitmap,
                         roi = roiRect,
                         allLines = lines,
-                        compactMode = false
+                        compactMode = false,
+                        motionMode = motionMode
                     )
                 }
             }
@@ -316,7 +382,8 @@ class LocalScreenshotRecognizer(private val context: Context) {
         bitmap: Bitmap,
         roi: Rect,
         allLines: List<Text.Line>,
-        compactMode: Boolean
+        compactMode: Boolean,
+        motionMode: Boolean = false
     ): LadderOutcome? {
         val width = roi.width()
         val height = roi.height()
@@ -350,7 +417,9 @@ class LocalScreenshotRecognizer(private val context: Context) {
                 val hue = hsv[0]
                 val sat = hsv[1]
                 val value = hsv[2]
-                if (sat >= 0.45f && value >= 0.45f) {
+                val minSat = if (motionMode) 0.36f else 0.45f
+                val minVal = if (motionMode) 0.38f else 0.45f
+                if (sat >= minSat && value >= minVal) {
                     if (hue in 192f..240f) {
                         blueCount++
                         blueSumX += x
@@ -408,11 +477,14 @@ class LocalScreenshotRecognizer(private val context: Context) {
             return null
         }
 
-        // 防止把空心红色按钮边框、宽幅红条或细文字误判为实心彩球
+        // 防止把空心红色按钮边框、宽幅红条或细文字误判为实心彩球；滑动模式允许适度纵向拉伸拖影
         if (boxW <= 10 || boxH <= 10) return null
         val fillRatio = colorCount.toFloat() / (boxW * boxH).toFloat()
-        val aspectRatio = max(boxW.toFloat() / boxH.toFloat(), boxH.toFloat() / boxW.toFloat())
-        if (fillRatio < 0.22f || aspectRatio > 1.55f) return null
+        val widthToHeight = boxW.toFloat() / boxH.toFloat()
+        val heightToWidth = boxH.toFloat() / boxW.toFloat()
+        val minFill = if (motionMode) 0.18f else 0.22f
+        val maxTallStretch = if (motionMode) 1.95f else 1.55f
+        if (fillRatio < minFill || widthToHeight > 1.55f || heightToWidth > maxTallStretch) return null
 
         val searchTop = max(0, (bMinY - radius * 0.45f).toInt())
         val searchBottom = min(height - 1, (cy + radius * 0.10f).toInt())
@@ -451,10 +523,7 @@ class LocalScreenshotRecognizer(private val context: Context) {
         return digit?.let { LadderOutcome.fromColorAndNumber(isBlue = isBlue, number = it) }
     }
 
-    private fun extractIssueNo(text: String): String? {
-        return ISSUE_REGEX.find(text)?.groupValues?.get(1)
-            ?: PLAIN_ISSUE_REGEX.find(text)?.groupValues?.get(1)
-    }
+    private fun extractIssueNo(text: String): String? = extractIssueNoFuzzy(text)
 
     private fun extractDateTime(text: String): Pair<String, Long>? {
         val match = DATE_TIME_REGEX.find(text) ?: return null
@@ -524,8 +593,34 @@ class LocalScreenshotRecognizer(private val context: Context) {
         private const val TARGET_WIDTH_PX = 1080
         private val ISSUE_REGEX = Regex("""N[oO0]\.?\s*(\d{10,14})""")
         private val PLAIN_ISSUE_REGEX = Regex("""\b(20\d{10,12})\b""")
+        private val FUZZY_ISSUE_REGEX = Regex("""N[oO0]\.?\s*([0-9OoIl|SsBZzGq]{10,14})""")
         private val DATE_TIME_REGEX = Regex(
             """(20\d{2})\s*[-/.—–年]\s*(\d{1,2})\s*[-/.—–月]\s*(\d{1,2})\s*日?\s*(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?"""
         )
+
+        /**
+         * 严格期号提取 + 滑动模糊 OCR 形近字容错（仅在 10~14 位且以 "20" 开头时接受）。
+         */
+        internal fun extractIssueNoFuzzy(text: String): String? {
+            ISSUE_REGEX.find(text)?.groupValues?.get(1)?.takeIf { it.startsWith("20") }?.let { return it }
+            PLAIN_ISSUE_REGEX.find(text)?.groupValues?.get(1)?.let { return it }
+            val fuzzy = FUZZY_ISSUE_REGEX.find(text)?.groupValues?.get(1) ?: return null
+            val normalized = buildString(fuzzy.length) {
+                for (ch in fuzzy) {
+                    when (ch) {
+                        'O', 'o' -> append('0')
+                        'I', 'l', '|' -> append('1')
+                        'Z', 'z' -> append('2')
+                        'S', 's' -> append('5')
+                        'G' -> append('6')
+                        'B' -> append('8')
+                        'q' -> append('9')
+                        in '0'..'9' -> append(ch)
+                        else -> return null
+                    }
+                }
+            }
+            return if (normalized.length in 10..14 && normalized.startsWith("20")) normalized else null
+        }
     }
 }
