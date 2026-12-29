@@ -210,17 +210,17 @@ class ScreenCaptureService : Service() {
             else -> 1080
         }
         rawHandoffCapacity = when {
-            maxHeapMb >= 512L -> 10
+            maxHeapMb >= 512L -> 12
             maxHeapMb >= 384L -> 8
             else -> 6
         }
         encodedQueueCapacity = when {
-            maxHeapMb >= 512L -> 240
-            maxHeapMb >= 384L -> 160
-            else -> 100
+            maxHeapMb >= 512L -> 500
+            maxHeapMb >= 384L -> 280
+            else -> 140
         }
 
-        val thread = HandlerThread("LadderCapture60fpsThread").apply { start() }
+        val thread = HandlerThread("LadderCapture120fpsThread").apply { start() }
         captureThread = thread
         val handler = Handler(thread.looper)
         captureHandler = handler
@@ -251,16 +251,20 @@ class ScreenCaptureService : Service() {
 
         val (captureW, captureH, density) = computeCaptureGeometry(activeTargetWidth)
         val reader = runCatching {
-            ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 10)
+            ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 12)
         }.getOrElse {
-            ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 6)
+            runCatching {
+                ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 10)
+            }.getOrElse {
+                ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 6)
+            }
         }
         imageReader = reader
 
         reader.setOnImageAvailableListener({ r -> drainIncomingImages(r) }, handler)
 
         virtualDisplay = projection.createVirtualDisplay(
-            "LadderLiveCapture60fps",
+            "LadderLiveCapture120fps",
             captureW,
             captureH,
             density,
@@ -272,7 +276,7 @@ class ScreenCaptureService : Service() {
 
         _state.value = LiveCaptureState(
             isCapturing = true,
-            statusText = "${captureW}px · 60fps 满载监听中（${encodedQueueCapacity} 帧缓冲 · ${recognizers.size} 并发 OCR）",
+            statusText = "${captureW}px · 120fps 满血监听中（${encodedQueueCapacity} 帧缓冲 · ${recognizers.size} 并发 OCR）",
             lastUpdateMillis = System.currentTimeMillis()
         )
 
@@ -623,8 +627,9 @@ class ScreenCaptureService : Service() {
         val cores = Runtime.getRuntime().availableProcessors()
         val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
         return when {
-            cores >= 8 && maxHeapMb >= 512L -> 6
-            cores >= 6 -> 4
+            // 保留 1 核专供捕获线程与系统渲染，其余核心全部投入 OCR
+            cores >= 8 && maxHeapMb >= 512L -> 7
+            cores >= 6 -> 5
             cores >= 4 -> 3
             else -> 2
         }
@@ -801,12 +806,12 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "ladder_live_capture_channel"
         private const val NOTIFICATION_ID = 20261
 
-        private const val ENCODER_WORKER_COUNT = 2
-        private const val JPEG_QUALITY = 88
-        private const val MIN_ENQUEUE_INTERVAL_MS = 16L   // 最高 ~60fps 原生满帧采样
-        private const val SCROLL_DIFF_THRESHOLD = 1.4     // 超灵敏 16×16 滑动差分阈值
+        private const val ENCODER_WORKER_COUNT = 3
+        private const val JPEG_QUALITY = 92
+        private const val MIN_ENQUEUE_INTERVAL_MS = 8L    // 最高 ~120fps（跟随系统 VirtualDisplay 推送上限）
+        private const val SCROLL_DIFF_THRESHOLD = 1.2     // 超灵敏 16×16 滑动差分阈值
         private const val DUPLICATE_SIG_THRESHOLD = 1.0   // 仅对“已成功解析”帧做精确去重
-        private const val MAX_RECENT_SIGS = 24
+        private const val MAX_RECENT_SIGS = 32
         private const val TRAIN_DEBOUNCE_MS = 600L
         private const val TRAIN_BATCH_THRESHOLD = 20
         private const val LIVE_TRAIN_EPOCHS = 4

@@ -135,7 +135,8 @@ class LocalScreenshotRecognizer(private val context: Context) {
     }
 
     /**
-     * 加强 1D 纵向去模糊锐化核：out = clamp(2.4 * cur - 0.7 * (top + bottom))
+     * 加强 1D 纵向去模糊锐化核（原地行缓冲版，内存占用减半）：
+     * out = clamp(2.4 * cur - 0.7 * (top + bottom))
      * 专用于恢复快速上下甩屏时被拖糊的横笔数字与彩球边缘。
      */
     private fun createVerticalDeblurBitmap(src: Bitmap): Bitmap? {
@@ -145,25 +146,26 @@ class LocalScreenshotRecognizer(private val context: Context) {
         return runCatching {
             val pixels = IntArray(w * h)
             src.getPixels(pixels, 0, w, 0, 0, w, h)
-            val out = IntArray(w * h)
-            System.arraycopy(pixels, 0, out, 0, w)
-            System.arraycopy(pixels, (h - 1) * w, out, (h - 1) * w, w)
+            val prevRow = IntArray(w)
+            val curRow = IntArray(w)
+            System.arraycopy(pixels, 0, prevRow, 0, w)
             for (y in 1 until h - 1) {
                 val row = y * w
-                val upRow = (y - 1) * w
                 val dnRow = (y + 1) * w
+                System.arraycopy(pixels, row, curRow, 0, w)
                 for (x in 0 until w) {
-                    val c = pixels[row + x]
-                    val u = pixels[upRow + x]
+                    val c = curRow[x]
+                    val u = prevRow[x]
                     val d = pixels[dnRow + x]
 
                     val r = ((Color.red(c) * 240 - (Color.red(u) + Color.red(d)) * 70) / 100).coerceIn(0, 255)
                     val g = ((Color.green(c) * 240 - (Color.green(u) + Color.green(d)) * 70) / 100).coerceIn(0, 255)
                     val b = ((Color.blue(c) * 240 - (Color.blue(u) + Color.blue(d)) * 70) / 100).coerceIn(0, 255)
-                    out[row + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    pixels[row + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
+                System.arraycopy(curRow, 0, prevRow, 0, w)
             }
-            Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888)
+            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
         }.getOrNull()
     }
 

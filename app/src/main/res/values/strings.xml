@@ -122,7 +122,7 @@
     <string name="cd_delete_model_button">删除本地大模型文件</string>
     <string name="cd_send_question_button">发送问题给本地大模型</string>
     <string name="live_capture_title">高速防漏帧实时抓屏</string>
-    <string name="live_capture_subtitle">最高 1440P · 60fps 满帧 · 240帧缓冲 · 6并发OCR + 加强去模糊</string>
+    <string name="live_capture_subtitle">最高 1440P · 120fps · 500帧缓冲 · 7并发OCR + 原地去模糊</string>
     <string name="live_capture_start">选择应用并开启实时学习</string>
     <string name="live_capture_stop">停止实时读取</string>
     <string name="live_capture_note">使用 Android 官方单应用屏幕共享（无需无障碍或读取应用列表）。开启后切回目标应用即可，若对方开启防截屏保护会提示黑屏。</string>
