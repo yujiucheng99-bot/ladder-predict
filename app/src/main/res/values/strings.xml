@@ -121,8 +121,8 @@
     <string name="local_ai_footnote">内置可训练 GRU 神经网络 + 可选 LiteRT-LM 端侧大模型 · 数据仅存本机 · 仅供参考</string>
     <string name="cd_delete_model_button">删除本地大模型文件</string>
     <string name="cd_send_question_button">发送问题给本地大模型</string>
-    <string name="live_capture_title">实时抓取所选应用屏幕</string>
-    <string name="live_capture_subtitle">系统弹窗中选择目标应用 · 每 0.3 秒检测画面变化并自动喂给 AI 学习</string>
+    <string name="live_capture_title">高速防漏帧实时抓屏</string>
+    <string name="live_capture_subtitle">事件驱动 11fps 抓帧 · 28帧缓冲队列 · 双并发 OCR（快速翻页不漏读）</string>
     <string name="live_capture_start">选择应用并开启实时学习</string>
     <string name="live_capture_stop">停止实时读取</string>
     <string name="live_capture_note">使用 Android 官方单应用屏幕共享（无需无障碍或读取应用列表）。开启后切回目标应用即可，若对方开启防截屏保护会提示黑屏。</string>

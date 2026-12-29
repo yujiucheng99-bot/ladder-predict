@@ -163,11 +163,18 @@ fun LiveCaptureCard(
                         fontSize = 12.sp,
                         color = if (warn) BallRed else InkPrimary
                     )
-                    if (captureState.sessionAddedCount > 0) {
+                    if (captureState.sessionAddedCount > 0 || captureState.pendingFrameCount > 0 || captureState.processedFrameCount > 0) {
                         val latestDesc = buildString {
-                            append("本次自动学习新增 ${captureState.sessionAddedCount} 期")
-                            captureState.lastCapturedIssue?.let { append(" · 最新 No.$it") }
-                            captureState.lastCapturedOutcome?.let { append("（$it）") }
+                            if (captureState.sessionAddedCount > 0) {
+                                append("本次新增 ${captureState.sessionAddedCount} 期")
+                                captureState.lastCapturedIssue?.let { append(" · 最新 No.$it") }
+                                captureState.lastCapturedOutcome?.let { append("（$it）") }
+                            } else {
+                                append("高速队列已扫 ${captureState.processedFrameCount} 帧")
+                            }
+                            if (captureState.pendingFrameCount > 0) {
+                                append(" · 待解析 ${captureState.pendingFrameCount} 帧")
+                            }
                         }
                         Text(
                             text = latestDesc,
