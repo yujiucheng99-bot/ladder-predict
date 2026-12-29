@@ -34,26 +34,87 @@ data class PredictionResult(
         get() = backtestHitRateTenths?.let { "${it / 10}.${it % 10}%" }
 }
 
+data class ModelLeaderboardEntry(
+    val name: String,
+    val hits: Int,
+    val total: Int,
+    val logLoss: Float
+) {
+    val hitRateTenths: Int
+        get() = if (total > 0) ((hits.toDouble() / total) * 1000.0).toInt().coerceIn(0, 1000) else 250
+
+    val formattedHitRate: String
+        get() = "${hitRateTenths / 10}.${hitRateTenths % 10}%"
+}
+
+data class BacktestLabReport(
+    val totalEvaluated: Int,
+    val hits: Int,
+    val hitRateTenths: Int,
+    val colorHits: Int,
+    val ladderHits: Int,
+    val logLoss: Float,
+    val brierScore: Float,
+    val zScore: Float,
+    val currentHitStreak: Int,
+    val maxHitStreak: Int,
+    val maxMissStreak: Int,
+    val cumulativeRateCurve: List<Float>,
+    val recentHits: List<Boolean>,
+    val leaderboard: List<ModelLeaderboardEntry>
+) {
+    val formattedHitRate: String
+        get() = "${hitRateTenths / 10}.${hitRateTenths % 10}%"
+
+    val formattedColorRate: String
+        get() = if (totalEvaluated > 0) {
+            val t = ((colorHits.toDouble() / totalEvaluated) * 1000.0).toInt().coerceIn(0, 1000)
+            "${t / 10}.${t % 10}%"
+        } else "—"
+
+    val formattedLadderRate: String
+        get() = if (totalEvaluated > 0) {
+            val t = ((ladderHits.toDouble() / totalEvaluated) * 1000.0).toInt().coerceIn(0, 1000)
+            "${t / 10}.${t % 10}%"
+        } else "—"
+
+    val isStatisticallyNotable: Boolean
+        get() = totalEvaluated >= 30 && zScore >= 1.96f
+}
+
 /**
- * 本地全量无限记忆在线学习预测引擎：
+ * 本地全量无限记忆在线学习预测引擎 (v2 8子模型强化版)：
  * 1. 遍历本地 Room 中按时间升序排列的全部记录（无条数上限）
- * 2. 融合多组独立子模型：
+ * 2. 融合 8 组独立子模型：
  *    - 全局 Dirichlet 平滑分布
- *    - 指数时间衰减近期分布
- *    - 1~6 阶马尔可夫序列记忆转移
+ *    - 短期指数衰减分布 (半衰期 30 期)
+ *    - 中期指数衰减分布 (半衰期 120 期)
+ *    - 1~8 阶马尔可夫序列记忆转移
  *    - 颜色(蓝/红) × 梯数(3/4) 边际转移分解
  *    - 连出长度(Streak)转移记忆
  *    - 在线 Softmax 逻辑回归 (SGD) 权重学习
+ *    - 二阶周期转移 (Lag-2 Transition)
  * 3. 在历史样本上执行无泄漏滚动回测(walk-forward)，用实际对数似然自适应加权，
- *    并计算真实样本回测命中率、预计下一期期号与参考时间。
+ *    并生成完整的样本外回测实验室报告（含 Z-Score、Log-Loss、Brier 分数与子模型榜单）。
  */
 object PredictionEngine {
     private val OUTCOMES = LadderOutcome.entries
-    private const val MAX_ORDER = 6
+    private val MODEL_NAMES = listOf(
+        "全局分布",
+        "短期衰减(30)",
+        "中期衰减(120)",
+        "1~8阶马尔可夫",
+        "颜色×梯数分解",
+        "连出记忆",
+        "Softmax SGD",
+        "二阶转移(Lag2)"
+    )
+    private const val MAX_ORDER = 8
     private const val DIRICHLET_PRIOR = 2.0
+    private const val SHORT_HALF_LIFE = 30.0
     private const val RECENCY_HALF_LIFE = 120.0
-    private const val BACKTEST_WINDOW_MAX = 80
-    private const val FEATURE_DIM = 17 // 1 bias + 3*4 lag one-hot + 2 color/ladder + 2 streak features
+    private const val BACKTEST_WINDOW_MAX = 150
+    private const val FEATURE_DIM = 21 // 1 bias + 3*4 lag one-hot + 2 color/ladder + 2 streak + 4 roll10
 
     fun predict(records: List<LadderRecord>): PredictionResult {
         val sortedRecords = records
@@ -163,18 +224,141 @@ object PredictionEngine {
         return computeEnsembleDistributionQuick(idxSeq)
     }
 
+    fun computeBacktestReport(records: List<LadderRecord>): BacktestLabReport? {
+        val sortedRecords = records
+            .sortedWith(compareBy<LadderRecord> { it.timestampMillis }.thenBy { it.issueNo })
+            .filter { it.outcome != null }
+        if (sortedRecords.size < 10) return null
+
+        val idxSeq = IntArray(sortedRecords.size) { sortedRecords[it].outcome!!.ordinal }
+        val evalStart = max(8, idxSeq.size - BACKTEST_WINDOW_MAX)
+        val numModels = MODEL_NAMES.size
+        val modelHits = IntArray(numModels)
+        val modelLossSum = DoubleArray(numModels)
+
+        var total = 0
+        var hits = 0
+        var colorHits = 0
+        var ladderHits = 0
+        var ensLossSum = 0.0
+        var brierSum = 0.0
+        var currentHitStreak = 0
+        var maxHitStreak = 0
+        var currentMissStreak = 0
+        var maxMissStreak = 0
+        val hitHistory = mutableListOf<Boolean>()
+        val rawCurve = mutableListOf<Float>()
+
+        for (targetIdx in evalStart until idxSeq.size) {
+            val prefix = idxSeq.copyOfRange(0, targetIdx)
+            val target = idxSeq[targetIdx]
+            val subPreds = computeSubModelsQuick(prefix)
+
+            val ensDist = blendWithDefaultWeights(subPreds, prefix.size)
+            val ensPred = argMax(ensDist)
+            val isHit = ensPred == target
+            total++
+            if (isHit) {
+                hits++
+                currentHitStreak++
+                currentMissStreak = 0
+                if (currentHitStreak > maxHitStreak) maxHitStreak = currentHitStreak
+            } else {
+                currentMissStreak++
+                currentHitStreak = 0
+                if (currentMissStreak > maxMissStreak) maxMissStreak = currentMissStreak
+            }
+            if (OUTCOMES[ensPred].isBlue == OUTCOMES[target].isBlue) colorHits++
+            if (OUTCOMES[ensPred].ladderCount == OUTCOMES[target].ladderCount) ladderHits++
+
+            ensLossSum += -ln(ensDist[target].coerceIn(1e-5, 0.9999))
+            var brier = 0.0
+            for (k in 0 until 4) {
+                val y = if (k == target) 1.0 else 0.0
+                val diff = ensDist[k] - y
+                brier += diff * diff
+            }
+            brierSum += brier
+
+            for (m in 0 until numModels) {
+                val p = subPreds[m]
+                if (argMax(p) == target) modelHits[m]++
+                modelLossSum[m] += -ln(p[target].coerceIn(1e-5, 0.9999))
+            }
+
+            hitHistory.add(isHit)
+            rawCurve.add(hits.toFloat() / total.toFloat())
+        }
+
+        if (total == 0) return null
+        val hitRateTenths = ((hits.toDouble() / total) * 1000.0).toInt().coerceIn(0, 1000)
+        val expectedHits = total * 0.25
+        val stdDev = kotlin.math.sqrt(total * 0.25 * 0.75).coerceAtLeast(1e-6)
+        val zScore = ((hits - expectedHits) / stdDev).toFloat()
+
+        val sampledCurve = if (rawCurve.size <= 40) {
+            rawCurve
+        } else {
+            val step = (rawCurve.size - 1).toFloat() / 39f
+            List(40) { idx -> rawCurve[(idx * step).toInt().coerceIn(0, rawCurve.lastIndex)] }
+        }
+
+        val entries = mutableListOf<ModelLeaderboardEntry>()
+        for (m in 0 until numModels) {
+            entries.add(
+                ModelLeaderboardEntry(
+                    name = MODEL_NAMES[m],
+                    hits = modelHits[m],
+                    total = total,
+                    logLoss = (modelLossSum[m] / total).toFloat()
+                )
+            )
+        }
+        entries.add(
+            ModelLeaderboardEntry(
+                name = "8模型融合集成",
+                hits = hits,
+                total = total,
+                logLoss = (ensLossSum / total).toFloat()
+            )
+        )
+        entries.sortWith(compareByDescending<ModelLeaderboardEntry> { it.hits }.thenBy { it.logLoss })
+
+        return BacktestLabReport(
+            totalEvaluated = total,
+            hits = hits,
+            hitRateTenths = hitRateTenths,
+            colorHits = colorHits,
+            ladderHits = ladderHits,
+            logLoss = (ensLossSum / total).toFloat(),
+            brierScore = (brierSum / total).toFloat(),
+            zScore = zScore,
+            currentHitStreak = currentHitStreak,
+            maxHitStreak = maxHitStreak,
+            maxMissStreak = maxMissStreak,
+            cumulativeRateCurve = sampledCurve,
+            recentHits = hitHistory.takeLast(20),
+            leaderboard = entries
+        )
+    }
+
     private fun computeEnsembleDistributionQuick(idxSeq: IntArray): DoubleArray {
-        val n = idxSeq.size
         val sub = computeSubModelsQuick(idxSeq)
+        return blendWithDefaultWeights(sub, idxSeq.size)
+    }
+
+    private fun blendWithDefaultWeights(sub: List<DoubleArray>, n: Int): DoubleArray {
         val maturity = (n.toDouble() / (n + 18.0)).coerceIn(0.05, 0.95)
-        // [global, recency, markov, factored, streak, sgd]
+        // [global, shortRecency, medRecency, markov, factored, streak, sgd, lag2]
         val w = doubleArrayOf(
-            0.20 - 0.08 * maturity,
-            0.18 + 0.02 * maturity,
-            0.20 + 0.06 * maturity,
-            0.16,
-            0.12 + 0.02 * maturity,
-            0.14 - 0.02 * maturity
+            0.16 - 0.06 * maturity,
+            0.12,
+            0.14 + 0.01 * maturity,
+            0.18 + 0.05 * maturity,
+            0.12,
+            0.10 + 0.01 * maturity,
+            0.10 - 0.01 * maturity,
+            0.08
         )
         val blended = DoubleArray(4)
         for (m in sub.indices) {
@@ -193,7 +377,15 @@ object PredictionEngine {
         for (o in idxSeq) globalCounts[o] += 1.0
         val globalDist = normalizeWithPrior(globalCounts, DIRICHLET_PRIOR)
 
-        // 2. 指数时间衰减近期分布
+        // 2. 短期指数衰减近期分布 (30 期半衰期)
+        val shortWeights = DoubleArray(4)
+        val shortLambda = ln(2.0) / SHORT_HALF_LIFE
+        for (i in 0 until n) {
+            shortWeights[idxSeq[i]] += exp(-shortLambda * (n - 1 - i))
+        }
+        val shortDist = normalizeWithPrior(shortWeights, DIRICHLET_PRIOR * 0.7)
+
+        // 3. 中期指数衰减近期分布 (120 期半衰期)
         val recencyWeights = DoubleArray(4)
         val decayLambda = ln(2.0) / RECENCY_HALF_LIFE
         for (i in 0 until n) {
@@ -201,10 +393,10 @@ object PredictionEngine {
         }
         val recencyDist = normalizeWithPrior(recencyWeights, DIRICHLET_PRIOR * 0.85)
 
-        // 3. 1~6 阶马尔可夫序列转移记忆
+        // 4. 1~8 阶马尔可夫序列转移记忆
         val markovDist = computeMultiOrderMarkov(idxSeq, globalDist, decayLambda)
 
-        // 4. 颜色(蓝/红) × 梯数(3/4) 边际转移分解
+        // 5. 颜色(蓝/红) × 梯数(3/4) 边际转移分解
         val colorDist = computeBinaryTransition(BooleanArray(n) { OUTCOMES[idxSeq[it]].isBlue })
         val ladderDist = computeBinaryTransition(BooleanArray(n) { OUTCOMES[idxSeq[it]].ladderCount == 3 })
         val factoredRaw = DoubleArray(4) { k ->
@@ -215,13 +407,34 @@ object PredictionEngine {
         }
         val factoredDist = normalize(factoredRaw)
 
-        // 5. 连出长度(Streak)转移记忆
+        // 6. 连出长度(Streak)转移记忆
         val streakDist = computeStreakTransition(idxSeq, globalDist)
 
-        // 6. 在线 Softmax 逻辑回归 (SGD) 序列权重模型
+        // 7. 在线 Softmax 逻辑回归 (SGD) 序列权重模型
         val sgdDist = computeOnlineSoftmaxModel(idxSeq, globalDist)
 
-        return listOf(globalDist, recencyDist, markovDist, factoredDist, streakDist, sgdDist)
+        // 8. 二阶周期转移 (Lag-2 Transition: X[t-2] -> X[t])
+        val lag2Dist = computeLag2Transition(idxSeq, globalDist)
+
+        return listOf(globalDist, shortDist, recencyDist, markovDist, factoredDist, streakDist, sgdDist, lag2Dist)
+    }
+
+    private fun computeLag2Transition(idxSeq: IntArray, fallback: DoubleArray): DoubleArray {
+        val n = idxSeq.size
+        if (n < 4) return fallback
+        val targetLag2 = idxSeq[n - 2]
+        val counts = DoubleArray(4)
+        var matches = 0.0
+        for (i in 2 until n) {
+            if (idxSeq[i - 2] == targetLag2) {
+                counts[idxSeq[i]] += 1.0
+                matches += 1.0
+            }
+        }
+        if (matches <= 0.0) return fallback
+        val dist = normalizeWithPrior(counts, 1.5)
+        val alpha = matches / (matches + 6.0)
+        return DoubleArray(4) { alpha * dist[it] + (1.0 - alpha) * fallback[it] }
     }
 
     private fun computeMultiOrderMarkov(
@@ -258,7 +471,9 @@ object PredictionEngine {
                     3 -> 2.1
                     4 -> 2.7
                     5 -> 3.3
-                    else -> 3.8
+                    6 -> 3.8
+                    7 -> 4.2
+                    else -> 4.6
                 }
                 val w = baseWeight * confidence
                 val dist = normalizeWithPrior(counts, 0.8)
@@ -322,6 +537,12 @@ object PredictionEngine {
             i--
         }
         f[16] = sameColorRun / 6.0
+
+        val rollStart = max(0, position - 10)
+        val rollLen = (position - rollStart).coerceAtLeast(1).toDouble()
+        for (k in rollStart until position) {
+            f[17 + idxSeq[k]] += 1.0 / rollLen
+        }
         return f
     }
 

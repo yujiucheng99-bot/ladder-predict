@@ -87,7 +87,7 @@
     <string name="brain_loss_chart_hint">越低代表拟合历史越深</string>
     <string name="brain_training_progress">正在反向传播训练：%1$d / %2$d 轮 · Loss %3$s</string>
     <string name="brain_action_train_30">喂养训练（+30轮）</string>
-    <string name="brain_action_train_60">深度训练（+60轮）</string>
+    <string name="brain_action_train_60">极深训练（+120轮）</string>
     <string name="brain_need_2_records">需先录入至少2期</string>
     <string name="brain_need_more_data">请先上传截图或补录至少 2 期开奖记录后再训练 AI</string>
     <string name="brain_honest_note">每次上传截图或补录都会自动评估上次预测并微调神经网络权重，持久化保存于本机。请重点关注「样本外验证」与「在线实测」对比 25.0% 随机基准；RNG 开奖本质随机，结果仅供参考。</string>
@@ -131,5 +131,27 @@
     <string name="live_overlay_not_granted">未开启 · 建议授权以便不切回 app 查看</string>
     <string name="live_overlay_grant_button">去授权悬浮窗</string>
     <string name="live_overlay_reshow_button">显示悬浮窗</string>
-    <string name="live_overlay_note">授权后会在目标应用右侧靠上显示纯白小悬浮窗（可拖动、可收起、不抢焦点、避开左侧彩球识别区）。</string>
+    <string name="live_overlay_note">授权后会在目标应用右侧靠上显示纯白小悬浮窗（可拖动、自动记住位置、可收起、不抢焦点、避开左侧彩球识别区）。</string>
+    <string name="lab_card_title">本地深度回测实验室</string>
+    <string name="lab_card_subtitle_count">严格样本外滚动回测 · 最近 %1$d 期</string>
+    <string name="lab_card_subtitle_empty">录入满 10 期后自动生成回测与榜单</string>
+    <string name="lab_badge_notable">统计偏离</string>
+    <string name="lab_badge_random_like">符合随机</string>
+    <string name="lab_empty_hint">当历史记录满 10 期后，将对 8 个子模型及融合集成进行无泄漏滚动回测，实时对比 25.0% 随机理论基准。</string>
+    <string name="lab_metric_exact">4项全中率</string>
+    <string name="lab_metric_color">单/双命中率</string>
+    <string name="lab_metric_ladder">3/4梯数率</string>
+    <string name="lab_curve_title">累计命中率曲线（红虚线=25%）</string>
+    <string name="lab_streak_summary">最长连中 %1$d · 最长连错 %2$d</string>
+    <string name="lab_recent_dots_title">最近 %1$d 期虚拟验证（蓝点=命中）</string>
+    <string name="lab_leaderboard_title">子模型样本外榜单（按命中率与 Log-Loss 排序）</string>
+    <string name="lab_honest_note">说明：所有计算均在手机本地完成（无法调用外部云端训练服务器）。若开奖为真 RNG 随机，无论多强模型长期命中率都会在 25.0% 附近波动；Z-Score ≥ 1.96 仅代表短样本出现偏离，不保证未来命中。</string>
+    <string name="brain_ensemble_subtitle">5 脑并行异构集成 · 总参数 %1$d 个 · 温度 T=%2$s</string>
+    <string name="brain_ensemble_members_title">5 脑投票权重与样本外 Log-Loss（自动降权过拟合脑）</string>
+    <string name="rng_diag_title">随机性统计体检</string>
+    <string name="rng_diag_subtitle">全量 %1$d 期 · 卡方 / 游程 / 自相关 / 条件熵</string>
+    <string name="rng_diag_need_more">录入满 20 期后自动体检</string>
+    <string name="rng_diag_empty_hint">当历史记录满 20 期后，将运行卡方分布检验、连开游程检验、1~10 阶自相关与信息熵测试，客观验证序列是否存在非随机规律。</string>
+    <string name="rng_diag_dist_title">四项实际占比（理想均匀各 25.0%）</string>
+    <string name="rng_diag_autocorr_title">1~10 阶自相关（蓝=单/双 红=3/4 · 虚线±%1$s）</string>
 </resources>

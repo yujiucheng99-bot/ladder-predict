@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.ai.EnsembleSnapshot
 import com.example.ai.NeuralBrainSnapshot
 import com.example.ui.theme.BallBlue
 import com.example.ui.theme.BallBlueBorder
@@ -65,6 +66,7 @@ fun NeuralBrainCard(
     liveLoss: Float?,
     onTrainClick: (epochs: Int) -> Unit,
     onResetClick: () -> Unit,
+    ensembleSnapshot: EnsembleSnapshot? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -131,10 +133,18 @@ fun NeuralBrainCard(
                             }
                         }
                         Text(
-                            text = stringResource(
-                                R.string.brain_card_subtitle,
-                                snapshot.parameterCount
-                            ),
+                            text = if (ensembleSnapshot != null) {
+                                stringResource(
+                                    R.string.brain_ensemble_subtitle,
+                                    ensembleSnapshot.totalParameterCount,
+                                    String.format(Locale.US, "%.2f", ensembleSnapshot.optimalTemperature)
+                                )
+                            } else {
+                                stringResource(
+                                    R.string.brain_card_subtitle,
+                                    snapshot.parameterCount
+                                )
+                            },
                             fontSize = 11.sp,
                             color = InkSecondary
                         )
@@ -248,6 +258,56 @@ fun NeuralBrainCard(
                 }
             }
 
+            // 5 脑并行投票权重分布
+            if (ensembleSnapshot != null && ensembleSnapshot.memberStats.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        text = stringResource(R.string.brain_ensemble_members_title),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = InkSecondary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        ensembleSnapshot.memberStats.forEach { m ->
+                            Surface(
+                                color = SoftSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, HairlineBorder),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 5.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = "${m.weightPercent}%",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BallBlue,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = m.name.take(2),
+                                        fontSize = 9.5.sp,
+                                        color = InkSecondary,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = m.valLogLoss?.let { String.format(Locale.US, "%.2f", it) } ?: "—",
+                                        fontSize = 8.5.sp,
+                                        color = InkTertiary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 训练中进度条
             if (isTraining) {
                 val fraction = if (trainEpochTotal > 0) {
@@ -309,7 +369,7 @@ fun NeuralBrainCard(
                 }
 
                 OutlinedButton(
-                    onClick = { onTrainClick(60) },
+                    onClick = { onTrainClick(120) },
                     enabled = !isTraining && totalRecords >= 2,
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, BallBlueBorder),

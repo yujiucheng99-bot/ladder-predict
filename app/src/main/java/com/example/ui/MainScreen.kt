@@ -115,6 +115,9 @@ fun MainScreen(viewModel: MainViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val llmState by viewModel.llmState.collectAsStateWithLifecycle()
     val brainSnapshot by viewModel.brainSnapshot.collectAsStateWithLifecycle()
+    val ensembleSnapshot by viewModel.ensembleSnapshot.collectAsStateWithLifecycle()
+    val backtestReport by viewModel.backtestReport.collectAsStateWithLifecycle()
+    val rngDiagnostics by viewModel.rngDiagnostics.collectAsStateWithLifecycle()
     val liveCaptureState by viewModel.liveCaptureState.collectAsStateWithLifecycle()
     var showClearDialog by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
@@ -362,12 +365,15 @@ fun MainScreen(viewModel: MainViewModel) {
                     AppTab.LOCAL_AI -> {
                         LocalAiTab(
                             brainSnapshot = brainSnapshot,
+                            ensembleSnapshot = ensembleSnapshot,
                             isBrainTraining = uiState.isBrainTraining,
                             brainTrainEpochCurrent = uiState.brainTrainEpochCurrent,
                             brainTrainEpochTotal = uiState.brainTrainEpochTotal,
                             brainTrainLiveLoss = uiState.brainTrainLiveLoss,
                             onTrainBrain = { viewModel.trainNeuralBrain(it) },
                             onResetBrain = { viewModel.resetNeuralBrain() },
+                            backtestReport = backtestReport,
+                            rngDiagnostics = rngDiagnostics,
                             liveCaptureState = liveCaptureState,
                             hasOverlayPermission = hasOverlayPermission,
                             onRequestOverlayPermission = { requestOverlayPermission() },

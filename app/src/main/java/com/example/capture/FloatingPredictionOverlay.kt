@@ -33,6 +33,7 @@ class FloatingPredictionOverlay(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(WindowManager::class.java)
+    private val prefs = context.getSharedPreferences("floating_overlay_prefs", Context.MODE_PRIVATE)
 
     private var rootView: View? = null
     private var params: WindowManager.LayoutParams? = null
@@ -43,6 +44,7 @@ class FloatingPredictionOverlay(
     private var titleText: TextView? = null
     private var subText: TextView? = null
     private var breakdownText: TextView? = null
+    private var attrText: TextView? = null
     private var badgeDot: View? = null
 
     private var lastPrediction: PredictionResult? = null
@@ -87,6 +89,7 @@ class FloatingPredictionOverlay(
             titleText = null
             subText = null
             breakdownText = null
+            attrText = null
             badgeDot = null
         }
     }
@@ -192,9 +195,17 @@ class FloatingPredictionOverlay(
             setPadding(0, dp(3), 0, 0)
         }
 
+        val attrSummary = TextView(context).apply {
+            setTextColor(Color.parseColor("#374151"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setPadding(0, dp(2), 0, 0)
+            visibility = View.GONE
+        }
+
         expanded.addView(topRow)
         expanded.addView(sub)
         expanded.addView(breakdown)
+        expanded.addView(attrSummary)
 
         container.addView(mini)
         container.addView(expanded)
@@ -206,6 +217,9 @@ class FloatingPredictionOverlay(
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+        val savedX = prefs.getInt("overlay_x", dp(12)).coerceAtLeast(0)
+        val savedY = prefs.getInt("overlay_y", dp(160)).coerceAtLeast(dp(40))
+
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -215,11 +229,11 @@ class FloatingPredictionOverlay(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = dp(12)
-            y = dp(160)
+            x = savedX
+            y = savedY
         }
 
-        // 支持手指拖动悬浮窗位置
+        // 支持手指拖动悬浮窗位置并记住上次摆放坐标
         var initialX = 0
         var initialY = 0
         var touchX = 0f
@@ -247,6 +261,12 @@ class FloatingPredictionOverlay(
                     }
                     dragging
                 }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        prefs.edit().putInt("overlay_x", lp.x).putInt("overlay_y", lp.y).apply()
+                    }
+                    dragging
+                }
                 else -> false
             }
         }
@@ -260,6 +280,7 @@ class FloatingPredictionOverlay(
             titleText = mainLabel
             subText = sub
             breakdownText = breakdown
+            attrText = attrSummary
             badgeDot = dot
         }
     }
@@ -293,6 +314,7 @@ class FloatingPredictionOverlay(
             subText?.text = lastStatusHint
             breakdownText?.text = ""
             breakdownText?.visibility = View.GONE
+            attrText?.visibility = View.GONE
             return
         }
 
@@ -319,5 +341,18 @@ class FloatingPredictionOverlay(
         }
         breakdownText?.text = miniRow
         breakdownText?.visibility = View.VISIBLE
+
+        val bluePct = pred.probabilities.filter { it.outcome.isBlue }.sumOf { it.percentTenths }
+        val threePct = pred.probabilities.filter { it.outcome.ladderCount == 3 }.sumOf { it.percentTenths }
+        val colorLabel = if (bluePct >= 500) "单 ${(bluePct / 10.0)}%" else "双 ${((1000 - bluePct) / 10.0)}%"
+        val ladderLabel = if (threePct >= 500) "3梯 ${(threePct / 10.0)}%" else "4梯 ${((1000 - threePct) / 10.0)}%"
+        val edge = top.percentTenths - 250
+        val confHint = when {
+            edge >= 100 -> "偏强信号"
+            edge >= 50 -> "轻度偏向"
+            else -> "接近随机"
+        }
+        attrText?.text = "$colorLabel · $ladderLabel · $confHint"
+        attrText?.visibility = View.VISIBLE
     }
 }

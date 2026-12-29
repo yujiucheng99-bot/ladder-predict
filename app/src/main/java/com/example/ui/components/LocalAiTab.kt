@@ -56,6 +56,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
+import com.example.ai.EnsembleSnapshot
 import com.example.ai.LlmBackendMode
 import com.example.ai.ModelSource
 import com.example.ai.NeuralBrainSnapshot
@@ -63,6 +64,8 @@ import com.example.ai.OnDeviceLlmManager
 import com.example.ai.OnDeviceLlmState
 import com.example.ai.OnDeviceModelPhase
 import com.example.capture.LiveCaptureState
+import com.example.domain.BacktestLabReport
+import com.example.domain.RngDiagnosticsReport
 import com.example.ui.theme.BallBlue
 import com.example.ui.theme.BallBlueBorder
 import com.example.ui.theme.BallBlueSoft
@@ -80,12 +83,15 @@ import com.example.ui.theme.TrackBackground
 @Composable
 fun LocalAiTab(
     brainSnapshot: NeuralBrainSnapshot,
+    ensembleSnapshot: EnsembleSnapshot?,
     isBrainTraining: Boolean,
     brainTrainEpochCurrent: Int,
     brainTrainEpochTotal: Int,
     brainTrainLiveLoss: Float?,
     onTrainBrain: (Int) -> Unit,
     onResetBrain: () -> Unit,
+    backtestReport: BacktestLabReport?,
+    rngDiagnostics: RngDiagnosticsReport?,
     liveCaptureState: LiveCaptureState,
     hasOverlayPermission: Boolean,
     onRequestOverlayPermission: () -> Unit,
@@ -117,6 +123,7 @@ fun LocalAiTab(
         // 1. 内置免下载、可自主训练成长的专属 GRU 神经 AI 大脑
         NeuralBrainCard(
             snapshot = brainSnapshot,
+            ensembleSnapshot = ensembleSnapshot,
             totalRecords = totalRecords,
             isTraining = isBrainTraining,
             trainEpochCurrent = brainTrainEpochCurrent,
@@ -126,7 +133,13 @@ fun LocalAiTab(
             onResetClick = onResetBrain
         )
 
-        // 2. 官方单应用实时屏幕读取（MediaProjection）自动喂养 AI
+        // 2. 本地 8 模型样本外回测与校准实验室
+        BacktestLabCard(report = backtestReport)
+
+        // 3. 真·随机性统计体检（卡方 / 游程 / 自相关 / 条件熵）
+        RngDiagnosticsCard(report = rngDiagnostics)
+
+        // 4. 官方单应用实时屏幕读取（MediaProjection）自动喂养 AI
         LiveCaptureCard(
             captureState = liveCaptureState,
             hasOverlayPermission = hasOverlayPermission,

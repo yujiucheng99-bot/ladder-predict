@@ -8,10 +8,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
 import com.example.ai.BrainTrainingOutcome
-import com.example.ai.LadderNeuralBrain
+import com.example.ai.EnsembleSnapshot
 import com.example.ai.LlmBackendMode
 import com.example.ai.ModelSource
 import com.example.ai.NeuralBrainSnapshot
+import com.example.ai.NeuralEnsembleManager
 import com.example.ai.OnDeviceLlmManager
 import com.example.ai.OnDeviceLlmState
 import com.example.capture.LiveCaptureState
@@ -21,9 +22,12 @@ import com.example.data.LadderOutcome
 import com.example.data.LadderRecord
 import com.example.data.LadderRepository
 import com.example.domain.AiRepository
+import com.example.domain.BacktestLabReport
 import com.example.domain.FirebaseAiRepository
 import com.example.domain.PredictionEngine
 import com.example.domain.PredictionResult
+import com.example.domain.RngDiagnosticsEngine
+import com.example.domain.RngDiagnosticsReport
 import com.example.recognition.LocalScreenshotRecognizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -70,6 +74,14 @@ data class MainUiState(
     val brainTrainLiveLoss: Float? = null
 )
 
+private data class MemoryPipelineResult(
+    val prediction: PredictionResult,
+    val recordsNewestFirst: List<LadderRecord>,
+    val ensembleSnapshot: EnsembleSnapshot,
+    val labReport: BacktestLabReport?,
+    val rngDiagnostics: RngDiagnosticsReport?
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = LadderDatabase.getInstance(application)
@@ -77,15 +89,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val aiRepository: AiRepository = FirebaseAiRepository(application)
     private val localRecognizer = LocalScreenshotRecognizer(application)
     private val onDeviceLlm = OnDeviceLlmManager(application)
-    private val neuralBrain = LadderNeuralBrain(
-        storageFile = java.io.File(application.filesDir, "neural_brain.json")
-    )
+    private val ensembleManager = NeuralEnsembleManager(application.filesDir)
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
     val llmState: StateFlow<OnDeviceLlmState> = onDeviceLlm.state
-    private val _brainSnapshot = MutableStateFlow(neuralBrain.getSnapshot())
+    private val _ensembleSnapshot = MutableStateFlow(ensembleManager.getSnapshot())
+    val ensembleSnapshot: StateFlow<EnsembleSnapshot> = _ensembleSnapshot.asStateFlow()
+    private val _brainSnapshot = MutableStateFlow(_ensembleSnapshot.value.primarySnapshot)
     val brainSnapshot: StateFlow<NeuralBrainSnapshot> = _brainSnapshot.asStateFlow()
+    private val _backtestReport = MutableStateFlow<BacktestLabReport?>(null)
+    val backtestReport: StateFlow<BacktestLabReport?> = _backtestReport.asStateFlow()
+    private val _rngDiagnostics = MutableStateFlow<RngDiagnosticsReport?>(null)
+    val rngDiagnostics: StateFlow<RngDiagnosticsReport?> = _rngDiagnostics.asStateFlow()
     val liveCaptureState: StateFlow<LiveCaptureState> = ScreenCaptureService.state
 
     init {
@@ -93,11 +109,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ScreenCaptureService.state.collect { capture ->
                 if (capture.sessionAddedCount > 0) {
                     val allSaved = repository.allRecordsChronological.first()
-                    neuralBrain.reloadFromDisk()
-                    _brainSnapshot.value = neuralBrain.getSnapshot()
+                    ensembleManager.reloadAllFromDisk()
+                    val snap = ensembleManager.getSnapshot()
+                    _ensembleSnapshot.value = snap
+                    _brainSnapshot.value = snap.primarySnapshot
                     if (_uiState.value.useNeuralPrediction && allSaved.isNotEmpty()) {
                         val pred = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                            neuralBrain.predictWithBrain(allSaved)
+                            ensembleManager.predictWithEnsemble(allSaved)
                         }
                         _uiState.update { it.copy(prediction = pred) }
                     }
@@ -108,7 +126,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.allRecordsChronological
                 .map { records ->
                     val predictionResult = if (_uiState.value.useNeuralPrediction && records.isNotEmpty()) {
-                        neuralBrain.predictWithBrain(records)
+                        ensembleManager.predictWithEnsemble(records)
                     } else {
                         PredictionEngine.predict(records)
                     }
@@ -116,15 +134,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         compareByDescending<LadderRecord> { it.timestampMillis }
                             .thenByDescending { it.issueNo }
                     )
-                    Triple(predictionResult, newestFirst, neuralBrain.getSnapshot())
+                    val labReport = PredictionEngine.computeBacktestReport(records)
+                    val diagReport = RngDiagnosticsEngine.analyze(records)
+                    MemoryPipelineResult(
+                        prediction = predictionResult,
+                        recordsNewestFirst = newestFirst,
+                        ensembleSnapshot = ensembleManager.getSnapshot(),
+                        labReport = labReport,
+                        rngDiagnostics = diagReport
+                    )
                 }
                 .flowOn(Dispatchers.Default)
-                .collect { (predictionResult, newestFirst, snapshot) ->
-                    _brainSnapshot.value = snapshot
+                .collect { payload ->
+                    _ensembleSnapshot.value = payload.ensembleSnapshot
+                    _brainSnapshot.value = payload.ensembleSnapshot.primarySnapshot
+                    _backtestReport.value = payload.labReport
+                    _rngDiagnostics.value = payload.rngDiagnostics
                     _uiState.update { current ->
                         current.copy(
-                            prediction = predictionResult,
-                            recordsNewestFirst = newestFirst
+                            prediction = payload.prediction,
+                            recordsNewestFirst = payload.recordsNewestFirst
                         )
                     }
                 }
@@ -215,10 +244,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val saveResult = repository.saveBatchDeduplicated(extractedRecords)
                 val allSaved = repository.allRecordsChronological.first()
-                // 先评估 AI 上一次预测是否命中，再把新数据喂给神经大脑自主学习
-                val brainResult = autoLearnFromRecords(allSaved, epochs = 12)
-                val neuralPred = neuralBrain.predictWithBrain(allSaved)
-                _brainSnapshot.value = brainResult.snapshot
+                // 先评估 AI 上一次预测是否命中，再把新数据喂给 5 脑并行集成自主学习
+                val ensSnap = autoLearnFromRecords(allSaved, epochs = 10)
+                val neuralPred = ensembleManager.predictWithEnsemble(allSaved)
+                _ensembleSnapshot.value = ensSnap
+                _brainSnapshot.value = ensSnap.primarySnapshot
+                val brainResult = BrainTrainingOutcome(ensSnap.primarySnapshot, 10)
 
                 val statusPrefix = if (saveResult.addedCount > 0) {
                     app.getString(
@@ -311,9 +342,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             val total = repository.saveSingle(record)
             val allSaved = repository.allRecordsChronological.first()
-            val brainResult = autoLearnFromRecords(allSaved, epochs = 10)
-            val neuralPred = neuralBrain.predictWithBrain(allSaved)
-            _brainSnapshot.value = brainResult.snapshot
+            val ensSnap = autoLearnFromRecords(allSaved, epochs = 8)
+            val neuralPred = ensembleManager.predictWithEnsemble(allSaved)
+            _ensembleSnapshot.value = ensSnap
+            _brainSnapshot.value = ensSnap.primarySnapshot
+            val brainResult = BrainTrainingOutcome(ensSnap.primarySnapshot, 8)
             val prefix = app.getString(R.string.status_manual_added, outcome.label, total)
             _uiState.update {
                 it.copy(
@@ -435,12 +468,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val allSaved = repository.allRecordsChronological.first()
             val pred = kotlinx.coroutines.withContext(Dispatchers.Default) {
                 if (useNeural && allSaved.isNotEmpty()) {
-                    neuralBrain.predictWithBrain(allSaved)
+                    ensembleManager.predictWithEnsemble(allSaved)
                 } else {
                     PredictionEngine.predict(allSaved)
                 }
             }
-            _brainSnapshot.value = neuralBrain.getSnapshot()
+            val snap = ensembleManager.getSnapshot()
+            _ensembleSnapshot.value = snap
+            _brainSnapshot.value = snap.primarySnapshot
             _uiState.update {
                 it.copy(
                     useNeuralPrediction = useNeural,
@@ -469,12 +504,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isBrainTraining = true,
                     brainTrainEpochCurrent = 0,
-                    brainTrainEpochTotal = epochs,
+                    brainTrainEpochTotal = epochs * 5,
                     brainTrainLiveLoss = null
                 )
             }
-            val result = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                neuralBrain.train(
+            val ensSnap = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                ensembleManager.trainAllParallel(
                     recordsChronological = allSaved,
                     epochs = epochs
                 ) { current, total, loss ->
@@ -488,23 +523,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             val newPred = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                neuralBrain.predictWithBrain(allSaved)
+                ensembleManager.predictWithEnsemble(allSaved)
             }
-            _brainSnapshot.value = result.snapshot
+            _ensembleSnapshot.value = ensSnap
+            _brainSnapshot.value = ensSnap.primarySnapshot
             _uiState.update {
                 it.copy(
                     prediction = newPred,
                     activeEngine = ActiveEngine.NEURAL_BRAIN,
                     useNeuralPrediction = true,
                     isBrainTraining = false,
-                    brainTrainEpochCurrent = epochs,
-                    brainTrainEpochTotal = epochs,
-                    brainTrainLiveLoss = result.snapshot.lastLoss,
+                    brainTrainEpochCurrent = epochs * 5,
+                    brainTrainEpochTotal = epochs * 5,
+                    brainTrainLiveLoss = ensSnap.ensembleValLogLoss ?: ensSnap.primarySnapshot.lastLoss,
                     statusMessage = app.getString(
                         R.string.status_brain_trained_done,
-                        result.epochsRan,
-                        result.snapshot.level,
-                        result.snapshot.levelTitle
+                        epochs,
+                        ensSnap.primarySnapshot.level,
+                        ensSnap.primarySnapshot.levelTitle
                     ),
                     isErrorStatus = false
                 )
@@ -515,12 +551,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetNeuralBrain() {
         val app = getApplication<Application>()
         viewModelScope.launch {
-            neuralBrain.resetBrain()
+            ensembleManager.resetAll()
             val allSaved = repository.allRecordsChronological.first()
             val pred = kotlinx.coroutines.withContext(Dispatchers.Default) {
                 PredictionEngine.predict(allSaved)
             }
-            _brainSnapshot.value = neuralBrain.getSnapshot()
+            val snap = ensembleManager.getSnapshot()
+            _ensembleSnapshot.value = snap
+            _brainSnapshot.value = snap.primarySnapshot
             _uiState.update {
                 it.copy(
                     prediction = pred,
@@ -534,15 +572,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun autoLearnFromRecords(
         allSaved: List<LadderRecord>,
         epochs: Int
-    ): BrainTrainingOutcome = kotlinx.coroutines.withContext(Dispatchers.Default) {
+    ): EnsembleSnapshot = kotlinx.coroutines.withContext(Dispatchers.Default) {
         val latest = allSaved.maxWithOrNull(
             compareBy<LadderRecord> { it.timestampMillis }.thenBy { it.issueNo }
         )
-        neuralBrain.evaluateIncomingLatest(latest)
+        ensembleManager.evaluateIncomingLatest(latest)
         if (allSaved.size >= 2) {
-            neuralBrain.train(allSaved, epochs = epochs)
+            ensembleManager.trainAllParallel(allSaved, epochs = epochs)
         } else {
-            BrainTrainingOutcome(snapshot = neuralBrain.getSnapshot(), epochsRan = 0)
+            ensembleManager.getSnapshot()
         }
     }
 

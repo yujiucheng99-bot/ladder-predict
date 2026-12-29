@@ -37,6 +37,8 @@ private data class CardAnchor(
     val topY: Int,
     val bottomY: Int,
     val centerY: Int,
+    val leftX: Int,
+    val rightX: Int,
     val issueNo: String?,
     val dateTimeText: String?,
     val timestampMillis: Long?
@@ -157,10 +159,6 @@ class LocalScreenshotRecognizer(private val context: Context) {
         val hasIssueAnywhere = ISSUE_REGEX.containsMatchIn(allText) || PLAIN_ISSUE_REGEX.containsMatchIn(allText)
         if (!hasTimestampAnywhere && !hasIssueAnywhere) return emptyList()
 
-        val looksLikeBettingPage = !hasTimestampAnywhere &&
-            (allText.contains("1.96") || allText.contains("3.92"))
-        if (looksLikeBettingPage) return emptyList()
-
         val anchors = buildCardAnchors(lines, bitmap.height)
         if (anchors.isEmpty()) return emptyList()
 
@@ -169,18 +167,66 @@ class LocalScreenshotRecognizer(private val context: Context) {
 
         for (i in anchors.indices) {
             val anchor = anchors[i]
-            val roiTop = (anchor.bottomY + (bitmap.height * 0.004f).toInt())
-                .coerceIn(0, bitmap.height - 1)
-            val nextTop = if (i + 1 < anchors.size) {
-                anchors[i + 1].topY - (bitmap.height * 0.01f).toInt()
-            } else {
-                min(bitmap.height, anchor.bottomY + (bitmap.height * 0.16f).toInt())
-            }
-            val roiBottom = nextTop.coerceIn(roiTop + 1, bitmap.height)
-            if (roiBottom - roiTop < (bitmap.height * 0.025f).toInt()) continue
+            val prevAnchor = anchors.getOrNull(i - 1)
+            val nextAnchor = anchors.getOrNull(i + 1)
 
-            val roiRect = Rect(0, roiTop, scanMaxX, roiBottom)
-            val outcome = detectOutcomeInCardRoi(bitmap, roiRect, lines) ?: continue
+            // 1) 优先识别「最新结果」紧凑列表行：左侧 No.XXXXXXXXXXXX，同行紧邻右侧是彩球，无单行时间戳
+            var outcome: LadderOutcome? = null
+            if (anchor.issueNo != null &&
+                anchor.dateTimeText == null &&
+                anchor.leftX < (bitmap.width * 0.35f).toInt()
+            ) {
+                val anchorHeight = max(16, anchor.bottomY - anchor.topY)
+                val distPrev = prevAnchor?.let { anchor.centerY - it.centerY }?.takeIf { it > 0 }
+                val distNext = nextAnchor?.let { it.centerY - anchor.centerY }?.takeIf { it > 0 }
+                val halfRow = when {
+                    distPrev != null && distNext != null -> (min(distPrev, distNext) * 0.48f).toInt()
+                    distNext != null -> min((distNext * 0.48f).toInt(), (bitmap.height * 0.045f).toInt())
+                    distPrev != null -> min((distPrev * 0.48f).toInt(), (bitmap.height * 0.045f).toInt())
+                    else -> max((anchorHeight * 1.5f).toInt(), (bitmap.height * 0.032f).toInt())
+                }.coerceAtLeast(max(anchorHeight, (bitmap.height * 0.020f).toInt()))
+
+                val rowTop = (anchor.centerY - halfRow).coerceIn(0, bitmap.height - 1)
+                val rowBottom = (anchor.centerY + halfRow).coerceIn(rowTop + 1, bitmap.height)
+                val roiLeft = (anchor.rightX + 4).coerceIn(0, bitmap.width - 1)
+                val roiRight = min(
+                    (bitmap.width * 0.62f).toInt(),
+                    anchor.rightX + (bitmap.width * 0.28f).toInt()
+                ).coerceIn(roiLeft + 1, bitmap.width)
+
+                if (roiRight - roiLeft >= 24 && rowBottom - rowTop >= 20) {
+                    val horizontalRoi = Rect(roiLeft, rowTop, roiRight, rowBottom)
+                    outcome = detectOutcomeInCardRoi(
+                        bitmap = bitmap,
+                        roi = horizontalRoi,
+                        allLines = lines,
+                        compactMode = true
+                    )
+                }
+            }
+
+            // 2) 若同行未检测到彩球，回退到标准「开奖结果」卡片布局：顶部期号/时间，下方左侧彩球
+            if (outcome == null) {
+                val roiTop = (anchor.bottomY + (bitmap.height * 0.004f).toInt())
+                    .coerceIn(0, bitmap.height - 1)
+                val nextTop = if (nextAnchor != null) {
+                    nextAnchor.topY - (bitmap.height * 0.01f).toInt()
+                } else {
+                    min(bitmap.height, anchor.bottomY + (bitmap.height * 0.16f).toInt())
+                }
+                val roiBottom = nextTop.coerceIn(roiTop + 1, bitmap.height)
+                if (roiBottom - roiTop >= (bitmap.height * 0.025f).toInt()) {
+                    val roiRect = Rect(0, roiTop, scanMaxX, roiBottom)
+                    outcome = detectOutcomeInCardRoi(
+                        bitmap = bitmap,
+                        roi = roiRect,
+                        allLines = lines,
+                        compactMode = false
+                    )
+                }
+            }
+
+            if (outcome == null) continue
 
             val issueNo = anchor.issueNo.orEmpty()
             val dateTimeText = anchor.dateTimeText.orEmpty()
@@ -215,11 +261,24 @@ class LocalScreenshotRecognizer(private val context: Context) {
             val issueMatch = extractIssueNo(text)
             val dtMatch = extractDateTime(text)
             if (issueMatch == null && dtMatch == null) continue
+
+            // 仅取包含期号文本的 element 边界，防止 OCR 把同行彩球文字拼进行框导致 rightX 越界
+            val issueBox = if (issueMatch != null) {
+                line.elements.firstOrNull { elem ->
+                    val t = elem.text
+                    t.contains(issueMatch) || t.contains(issueMatch.takeLast(6))
+                }?.boundingBox ?: box
+            } else {
+                box
+            }
+
             rawAnchors.add(
                 CardAnchor(
-                    topY = box.top,
-                    bottomY = box.bottom,
-                    centerY = box.centerY(),
+                    topY = issueBox.top,
+                    bottomY = issueBox.bottom,
+                    centerY = issueBox.centerY(),
+                    leftX = issueBox.left,
+                    rightX = issueBox.right,
                     issueNo = issueMatch,
                     dateTimeText = dtMatch?.first,
                     timestampMillis = dtMatch?.second
@@ -229,16 +288,19 @@ class LocalScreenshotRecognizer(private val context: Context) {
         if (rawAnchors.isEmpty()) return emptyList()
 
         val sorted = rawAnchors.sortedBy { it.centerY }
-        val mergeThreshold = max(18, (imageHeight * 0.022f).toInt())
+        val mergeThreshold = max(16, (imageHeight * 0.018f).toInt())
         val merged = mutableListOf<CardAnchor>()
 
         for (item in sorted) {
             val last = merged.lastOrNull()
             if (last != null && abs(item.centerY - last.centerY) <= mergeThreshold) {
+                val keepLastBox = last.issueNo != null || item.issueNo == null
                 merged[merged.lastIndex] = CardAnchor(
                     topY = min(last.topY, item.topY),
                     bottomY = max(last.bottomY, item.bottomY),
                     centerY = (last.centerY + item.centerY) / 2,
+                    leftX = if (keepLastBox) last.leftX else item.leftX,
+                    rightX = if (keepLastBox) last.rightX else item.rightX,
                     issueNo = last.issueNo ?: item.issueNo,
                     dateTimeText = last.dateTimeText ?: item.dateTimeText,
                     timestampMillis = last.timestampMillis ?: item.timestampMillis
@@ -253,7 +315,8 @@ class LocalScreenshotRecognizer(private val context: Context) {
     private fun detectOutcomeInCardRoi(
         bitmap: Bitmap,
         roi: Rect,
-        allLines: List<Text.Line>
+        allLines: List<Text.Line>,
+        compactMode: Boolean
     ): LadderOutcome? {
         val width = roi.width()
         val height = roi.height()
@@ -309,30 +372,49 @@ class LocalScreenshotRecognizer(private val context: Context) {
             }
         }
 
-        val minBallPixels = max(120, (width * height * 0.012f).toInt())
+        val minBallPixels = if (compactMode) {
+            max(100, (width * height * 0.015f).toInt())
+        } else {
+            max(120, (width * height * 0.012f).toInt())
+        }
         val isBlue: Boolean
         val cx: Float
         val cy: Float
         val radius: Float
         val bMinY: Int
+        val boxW: Int
+        val boxH: Int
+        val colorCount: Int
 
         if (blueCount >= redCount && blueCount >= minBallPixels) {
             isBlue = true
+            colorCount = blueCount
             cx = blueSumX.toFloat() / blueCount
             cy = blueSumY.toFloat() / blueCount
-            radius = max((blueMaxX - blueMinX + 1).toFloat(), (blueMaxY - blueMinY + 1).toFloat()) * 0.5f
+            boxW = blueMaxX - blueMinX + 1
+            boxH = blueMaxY - blueMinY + 1
+            radius = max(boxW.toFloat(), boxH.toFloat()) * 0.5f
             bMinY = blueMinY
         } else if (redCount > blueCount && redCount >= minBallPixels) {
             isBlue = false
+            colorCount = redCount
             cx = redSumX.toFloat() / redCount
             cy = redSumY.toFloat() / redCount
-            radius = max((redMaxX - redMinX + 1).toFloat(), (redMaxY - redMinY + 1).toFloat()) * 0.5f
+            boxW = redMaxX - redMinX + 1
+            boxH = redMaxY - redMinY + 1
+            radius = max(boxW.toFloat(), boxH.toFloat()) * 0.5f
             bMinY = redMinY
         } else {
             return null
         }
 
-        val searchTop = max(0, (bMinY - radius * 0.35f).toInt())
+        // 防止把空心红色按钮边框、宽幅红条或细文字误判为实心彩球
+        if (boxW <= 10 || boxH <= 10) return null
+        val fillRatio = colorCount.toFloat() / (boxW * boxH).toFloat()
+        val aspectRatio = max(boxW.toFloat() / boxH.toFloat(), boxH.toFloat() / boxW.toFloat())
+        if (fillRatio < 0.22f || aspectRatio > 1.55f) return null
+
+        val searchTop = max(0, (bMinY - radius * 0.45f).toInt())
         val searchBottom = min(height - 1, (cy + radius * 0.10f).toInt())
         val searchLeft = max(0, (cx - radius * 1.45f).toInt())
         val searchRight = min(width - 1, (cx + radius * 1.45f).toInt())

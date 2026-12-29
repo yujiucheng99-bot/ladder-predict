@@ -29,6 +29,7 @@ data class NeuralBrainSnapshot(
     val trainAccuracyTenths: Int?,
     val validationAccuracyTenths: Int?,
     val validationSampleCount: Int,
+    val validationLogLoss: Float? = null,
     val lossHistory: List<Float>,
     val accuracyHistory: List<Float>,
     val onlineHits: Int,
@@ -65,14 +66,16 @@ data class BrainTrainingOutcome(
  */
 class LadderNeuralBrain(
     private val storageFile: File? = null,
-    seed: Long = 20261228L
+    seed: Long = 20261228L,
+    private val hiddenDim: Int = 24,
+    private val bpttWindow: Int = 24,
+    private val l2WeightDecay: Double = 0.0006,
+    private val warmupSteps: Int = 12,
+    val displayName: String = "均衡主脑"
 ) {
-    // 网络结构超参数
-    private val inputDim = 11     // 4 one-hot + color + ladder + 3 streak feats + sin/cos minute
-    private val hiddenDim = 16    // GRU 隐藏记忆维度
+    // 网络结构超参数 (v3 支持多种子异构集成)
+    private val inputDim = 19     // 4 one-hot + color + ladder + 3 streaks + 4 roll10 + 2 roll30 + lag2rep + alt + sin/cos
     private val outputDim = 4     // 蓝三, 红三, 蓝四, 红四
-    private val bpttWindow = 16   // 截断反向传播时间窗口
-    private val l2WeightDecay = 0.0008
     private val gradClip = 2.0
 
     // GRU 可训练权重矩阵
@@ -110,6 +113,7 @@ class LadderNeuralBrain(
     private var trainAccuracyTenths: Int? = null
     private var validationAccuracyTenths: Int? = null
     private var validationSampleCount = 0
+    private var validationLogLoss: Float? = null
     private val lossHistory = mutableListOf<Float>()
     private val accuracyHistory = mutableListOf<Float>()
     private var onlineHits = 0
@@ -171,6 +175,7 @@ class LadderNeuralBrain(
         trainAccuracyTenths = null
         validationAccuracyTenths = null
         validationSampleCount = 0
+        validationLogLoss = null
         lossHistory.clear()
         accuracyHistory.clear()
         onlineHits = 0
@@ -198,6 +203,7 @@ class LadderNeuralBrain(
             trainAccuracyTenths = trainAccuracyTenths,
             validationAccuracyTenths = validationAccuracyTenths,
             validationSampleCount = validationSampleCount,
+            validationLogLoss = validationLogLoss,
             lossHistory = lossHistory.toList(),
             accuracyHistory = accuracyHistory.toList(),
             onlineHits = onlineHits,
@@ -291,8 +297,8 @@ class LadderNeuralBrain(
                 val xhCache = Array(segLen) { DoubleArray(concatDim) }
                 val xrhCache = Array(segLen) { DoubleArray(concatDim) }
 
-                // 如果有前置上下文，做最多 8 步无梯度预热隐藏状态
-                val warmupStart = max(0, start - 8)
+                // 如果有前置上下文，做最多 12 步无梯度预热隐藏状态
+                val warmupStart = max(0, start - warmupSteps)
                 for (t in warmupStart until start) {
                     val nextH = gruStepForwardOnly(features[t], hStates[0])
                     System.arraycopy(nextH, 0, hStates[0], 0, hiddenDim)
@@ -476,6 +482,7 @@ class LadderNeuralBrain(
         trainAccuracyTenths = evalResult.trainAccTenths
         validationAccuracyTenths = evalResult.valAccTenths
         validationSampleCount = valCount
+        validationLogLoss = evalResult.valLogLoss
         lastTrainedAtMillis = System.currentTimeMillis()
 
         val accForCurve = (evalResult.valAccTenths ?: evalResult.trainAccTenths) / 1000f
@@ -509,12 +516,16 @@ class LadderNeuralBrain(
             lastProbs = probs
         }
 
-        // 若大脑训练轮次极少，平滑融合一点统计先验；随着训练深入由神经大脑主导
+        // 基于训练轮次与样本外验证 LogLoss 动态调整融合权重（防止过拟合）
+        val randomLogLoss = ln(4.0).toFloat()
+        val valEdge = validationLogLoss?.let { (randomLogLoss - it).coerceIn(-0.25f, 0.6f) } ?: 0f
         val brainTrust = if (totalTrainedEpochs <= 0) {
             0.0
         } else {
-            ((totalTrainedEpochs.toDouble() / (totalTrainedEpochs + 12.0)) *
-                (valid.size.toDouble() / (valid.size + 8.0))).coerceIn(0.35, 1.0)
+            val baseMaturity = ((totalTrainedEpochs.toDouble() / (totalTrainedEpochs + 10.0)) *
+                (valid.size.toDouble() / (valid.size + 6.0))).coerceIn(0.35, 0.90)
+            val calibrationAdjust = (valEdge * 0.45).toDouble()
+            (baseMaturity + calibrationAdjust).coerceIn(0.25, 0.92)
         }
 
         val blended = DoubleArray(outputDim) { idx ->
@@ -538,7 +549,64 @@ class LadderNeuralBrain(
         )
     }
 
-    private data class SequenceEval(val trainAccTenths: Int, val valAccTenths: Int?)
+    /**
+     * 仅返回原始未融合的 4 项概率分布（供多种子并行 Bagging 集成与温度校准使用）。
+     */
+    @Synchronized
+    fun predictRawDistribution(recordsChronological: List<LadderRecord>): DoubleArray {
+        val valid = recordsChronological
+            .sortedWith(compareBy<LadderRecord> { it.timestampMillis }.thenBy { it.issueNo })
+            .filter { it.outcome != null }
+        if (valid.isEmpty()) return DoubleArray(outputDim) { 0.25 }
+
+        val features = buildFeatureSequence(valid)
+        val h = DoubleArray(hiddenDim)
+        var lastProbs = DoubleArray(outputDim) { 0.25 }
+        for (t in features.indices) {
+            val (nextH, probs) = gruStepAndPredict(features[t], h)
+            System.arraycopy(nextH, 0, h, 0, hiddenDim)
+            lastProbs = probs
+        }
+        return lastProbs
+    }
+
+    /**
+     * 返回严格样本外验证区间的逐期概率预测与真实标签（供集成温度校准与权重优化使用）。
+     */
+    @Synchronized
+    fun getValidationPredictions(recordsChronological: List<LadderRecord>): Pair<List<DoubleArray>, IntArray> {
+        val valid = recordsChronological
+            .sortedWith(compareBy<LadderRecord> { it.timestampMillis }.thenBy { it.issueNo })
+            .filter { it.outcome != null }
+        if (valid.size < 16) return emptyList<DoubleArray>() to IntArray(0)
+
+        val features = buildFeatureSequence(valid)
+        val targets = IntArray(valid.size) { valid[it].outcome!!.ordinal }
+        val totalTransitions = valid.size - 1
+        val valCount = min(40, max(3, (totalTransitions * 0.2).toInt()))
+        val trainEndIdx = totalTransitions - valCount
+
+        val h = DoubleArray(hiddenDim)
+        val valProbs = ArrayList<DoubleArray>(valCount)
+        val valTargets = IntArray(valCount)
+        var idx = 0
+        for (t in 0 until totalTransitions) {
+            val (nextH, probs) = gruStepAndPredict(features[t], h)
+            System.arraycopy(nextH, 0, h, 0, hiddenDim)
+            if (t >= trainEndIdx && idx < valCount) {
+                valProbs.add(probs)
+                valTargets[idx] = targets[t + 1]
+                idx++
+            }
+        }
+        return valProbs to valTargets
+    }
+
+    private data class SequenceEval(
+        val trainAccTenths: Int,
+        val valAccTenths: Int?,
+        val valLogLoss: Float?
+    )
 
     private fun evaluateSequence(
         features: Array<DoubleArray>,
@@ -551,17 +619,20 @@ class LadderNeuralBrain(
         var trainTotal = 0
         var valHits = 0
         var valTotal = 0
+        var valLossSum = 0.0
 
         for (t in 0 until targets.size - 1) {
             val (nextH, probs) = gruStepAndPredict(features[t], h)
             System.arraycopy(nextH, 0, h, 0, hiddenDim)
             val pred = argMax(probs)
+            val target = targets[t + 1]
             if (t < trainEndIdx) {
                 trainTotal++
-                if (pred == targets[t + 1]) trainHits++
+                if (pred == target) trainHits++
             } else {
                 valTotal++
-                if (pred == targets[t + 1]) valHits++
+                if (pred == target) valHits++
+                valLossSum += -ln(probs[target].coerceIn(1e-7, 1.0))
             }
         }
 
@@ -575,7 +646,8 @@ class LadderNeuralBrain(
         } else {
             null
         }
-        return SequenceEval(trainTenths, valTenths)
+        val valLoss = if (valTotal > 0 && valCount > 0) (valLossSum / valTotal).toFloat() else null
+        return SequenceEval(trainTenths, valTenths, valLoss)
     }
 
     private fun gruStepForwardOnly(x: DoubleArray, hPrev: DoubleArray): DoubleArray {
@@ -631,6 +703,7 @@ class LadderNeuralBrain(
     private fun buildFeatureSequence(records: List<LadderRecord>): Array<DoubleArray> {
         val result = Array(records.size) { DoubleArray(inputDim) }
         val cal = Calendar.getInstance()
+        val outcomes = Array(records.size) { records[it].outcome ?: LadderOutcome.BLUE_3 }
         var sameOutcomeStreak = 0
         var sameColorStreak = 0
         var sameLadderStreak = 0
@@ -638,31 +711,57 @@ class LadderNeuralBrain(
 
         for (i in records.indices) {
             val rec = records[i]
-            val out = rec.outcome ?: LadderOutcome.BLUE_3
+            val out = outcomes[i]
             if (prevOutcome == null) {
                 sameOutcomeStreak = 1
                 sameColorStreak = 1
                 sameLadderStreak = 1
             } else {
-                sameOutcomeStreak = if (out == prevOutcome) min(8, sameOutcomeStreak + 1) else 1
-                sameColorStreak = if (out.isBlue == prevOutcome.isBlue) min(8, sameColorStreak + 1) else 1
-                sameLadderStreak = if (out.ladderCount == prevOutcome.ladderCount) min(8, sameLadderStreak + 1) else 1
+                sameOutcomeStreak = if (out == prevOutcome) min(10, sameOutcomeStreak + 1) else 1
+                sameColorStreak = if (out.isBlue == prevOutcome.isBlue) min(10, sameColorStreak + 1) else 1
+                sameLadderStreak = if (out.ladderCount == prevOutcome.ladderCount) min(10, sameLadderStreak + 1) else 1
             }
+            val altFlag = if (prevOutcome != null && prevOutcome.isBlue != out.isBlue) 1.0 else -1.0
+            val lag2RepFlag = if (i >= 2 && outcomes[i - 2] == out) 1.0 else -1.0
             prevOutcome = out
+
+            // 近期 10 期分布特征（无泄漏，仅包含当前及之前）
+            val r10Start = max(0, i - 9)
+            val r10Len = (i - r10Start + 1).toDouble()
+            val c10 = IntArray(4)
+            for (k in r10Start..i) c10[outcomes[k].ordinal]++
+
+            // 近期 30 期颜色/梯数偏向
+            val r30Start = max(0, i - 29)
+            val r30Len = (i - r30Start + 1).toDouble()
+            var blue30 = 0
+            var three30 = 0
+            for (k in r30Start..i) {
+                if (outcomes[k].isBlue) blue30++
+                if (outcomes[k].ladderCount == 3) three30++
+            }
 
             val f = result[i]
             f[out.ordinal] = 1.0
             f[4] = if (out.isBlue) 1.0 else -1.0
             f[5] = if (out.ladderCount == 3) 1.0 else -1.0
-            f[6] = sameOutcomeStreak / 8.0
-            f[7] = sameColorStreak / 8.0
-            f[8] = sameLadderStreak / 8.0
+            f[6] = sameOutcomeStreak / 10.0
+            f[7] = sameColorStreak / 10.0
+            f[8] = sameLadderStreak / 10.0
+            f[9] = (c10[0] / r10Len) - 0.25
+            f[10] = (c10[1] / r10Len) - 0.25
+            f[11] = (c10[2] / r10Len) - 0.25
+            f[12] = (c10[3] / r10Len) - 0.25
+            f[13] = (blue30 / r30Len) - 0.5
+            f[14] = (three30 / r30Len) - 0.5
+            f[15] = lag2RepFlag
+            f[16] = altFlag
 
             cal.timeInMillis = rec.timestampMillis
             val minuteOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
             val angle = 2.0 * PI * minuteOfDay / 1440.0
-            f[9] = sin(angle)
-            f[10] = cos(angle)
+            f[17] = sin(angle)
+            f[18] = cos(angle)
         }
         return result
     }
@@ -768,7 +867,7 @@ class LadderNeuralBrain(
         runCatching {
             val sb = StringBuilder()
             fun putLine(k: String, v: String) { sb.append(k).append('=').append(v).append('\n') }
-            putLine("version", "1")
+            putLine("version", "2")
             putLine("wz", wz.encodeCsv())
             putLine("bz", bz.encodeCsv())
             putLine("wr", wr.encodeCsv())
@@ -784,6 +883,7 @@ class LadderNeuralBrain(
             trainAccuracyTenths?.let { putLine("trainAccuracyTenths", it.toString()) }
             validationAccuracyTenths?.let { putLine("validationAccuracyTenths", it.toString()) }
             putLine("validationSampleCount", validationSampleCount.toString())
+            validationLogLoss?.let { putLine("validationLogLoss", it.toString()) }
             putLine("lossHistory", lossHistory.joinToString(","))
             putLine("accuracyHistory", accuracyHistory.joinToString(","))
             putLine("onlineHits", onlineHits.toString())
@@ -813,7 +913,7 @@ class LadderNeuralBrain(
                     map[line.substring(0, eq)] = line.substring(eq + 1)
                 }
             }
-            if (map["version"] != "1") return false
+            if (map["version"] != "2") return false
             val lwz = map["wz"]?.decodeDoubleCsv() ?: return false
             if (lwz.size != wz.size) return false
             wz = lwz
@@ -831,6 +931,7 @@ class LadderNeuralBrain(
             trainAccuracyTenths = map["trainAccuracyTenths"]?.toIntOrNull()
             validationAccuracyTenths = map["validationAccuracyTenths"]?.toIntOrNull()
             validationSampleCount = map["validationSampleCount"]?.toIntOrNull() ?: 0
+            validationLogLoss = map["validationLogLoss"]?.toFloatOrNull()
             lossHistory.clear()
             map["lossHistory"]?.split(',')?.forEach { token ->
                 token.toFloatOrNull()?.takeIf { it.isFinite() }?.let { lossHistory.add(it) }
