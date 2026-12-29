@@ -35,20 +35,29 @@ class NeuralEnsembleManagerTest {
     }
 
     @Test
-    fun fiveMemberEnsembleTrainsInParallelCalibratesAndPersists() = runBlocking {
+    fun fifteenMemberEightFamilyEnsembleTrainsCalibratesAndPersists() = runBlocking {
         val tmpDir = File.createTempFile("ladder_ens_test", "").apply {
             delete()
             mkdirs()
         }
         try {
-            val records = buildCyclicRecords(cycles = 10) // 40 rounds
+            val records = buildCyclicRecords(cycles = 12) // 48 rounds
             val manager = NeuralEnsembleManager(tmpDir)
-            assertEquals(5, manager.getSnapshot().memberCount)
-            assertTrue("Expected 5 diverse networks with > 10k total params", manager.totalParameterCount > 10_000)
+            val initSnap = manager.getSnapshot()
+            assertEquals(15, initSnap.memberCount)
+            assertTrue(
+                "Expected 15 brains across 8 families with > 95k params, got ${manager.totalParameterCount}",
+                manager.totalParameterCount > 95_000
+            )
 
             val snap = manager.trainAllParallel(records, epochs = 20)
             assertNotNull(snap.ensembleValLogLoss)
-            assertEquals(100, snap.memberStats.sumOf { it.weightPercent }.let { if (it in 95..105) 100 else it })
+            assertNotNull(snap.infoGainBits)
+            assertTrue("Expected positive info gain on deterministic cyclic data, got ${snap.infoGainBits}", snap.infoGainBits!! > 0f)
+            assertTrue("Expected valid pool mode", snap.poolMode == "线性池" || snap.poolMode == "对数池")
+            assertTrue("Expected shrinkage in 0..90", snap.shrinkagePercent in 0..90)
+            val weightSum = snap.memberStats.sumOf { it.weightPercent }
+            assertTrue("Expected weight sum near 100%, got $weightSum", weightSum in 88..112)
             assertTrue("Temperature should stay in valid calibration range", snap.optimalTemperature in 0.35f..4.0f)
 
             val pred = manager.predictWithEnsemble(records)

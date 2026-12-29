@@ -24,6 +24,8 @@ import com.example.data.LadderRepository
 import com.example.domain.AiRepository
 import com.example.domain.BacktestLabReport
 import com.example.domain.FirebaseAiRepository
+import com.example.domain.LadderPrototypeAnalyzer
+import com.example.domain.LadderPrototypeReport
 import com.example.domain.PredictionEngine
 import com.example.domain.PredictionResult
 import com.example.domain.RngDiagnosticsEngine
@@ -79,7 +81,8 @@ private data class MemoryPipelineResult(
     val recordsNewestFirst: List<LadderRecord>,
     val ensembleSnapshot: EnsembleSnapshot,
     val labReport: BacktestLabReport?,
-    val rngDiagnostics: RngDiagnosticsReport?
+    val rngDiagnostics: RngDiagnosticsReport?,
+    val prototypeReport: LadderPrototypeReport?
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -102,6 +105,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val backtestReport: StateFlow<BacktestLabReport?> = _backtestReport.asStateFlow()
     private val _rngDiagnostics = MutableStateFlow<RngDiagnosticsReport?>(null)
     val rngDiagnostics: StateFlow<RngDiagnosticsReport?> = _rngDiagnostics.asStateFlow()
+    private val _prototypeReport = MutableStateFlow<LadderPrototypeReport?>(null)
+    val prototypeReport: StateFlow<LadderPrototypeReport?> = _prototypeReport.asStateFlow()
     val liveCaptureState: StateFlow<LiveCaptureState> = ScreenCaptureService.state
 
     init {
@@ -136,12 +141,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     val labReport = PredictionEngine.computeBacktestReport(records)
                     val diagReport = RngDiagnosticsEngine.analyze(records)
+                    val protoReport = LadderPrototypeAnalyzer.analyze(records)
                     MemoryPipelineResult(
                         prediction = predictionResult,
                         recordsNewestFirst = newestFirst,
                         ensembleSnapshot = ensembleManager.getSnapshot(),
                         labReport = labReport,
-                        rngDiagnostics = diagReport
+                        rngDiagnostics = diagReport,
+                        prototypeReport = protoReport
                     )
                 }
                 .flowOn(Dispatchers.Default)
@@ -150,6 +157,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _brainSnapshot.value = payload.ensembleSnapshot.primarySnapshot
                     _backtestReport.value = payload.labReport
                     _rngDiagnostics.value = payload.rngDiagnostics
+                    _prototypeReport.value = payload.prototypeReport
                     _uiState.update { current ->
                         current.copy(
                             prediction = payload.prediction,
@@ -500,11 +508,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
+            val targetTotalSteps = epochs * ensembleManager.memberCount
             _uiState.update {
                 it.copy(
                     isBrainTraining = true,
                     brainTrainEpochCurrent = 0,
-                    brainTrainEpochTotal = epochs * 5,
+                    brainTrainEpochTotal = targetTotalSteps,
                     brainTrainLiveLoss = null
                 )
             }
@@ -533,8 +542,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     activeEngine = ActiveEngine.NEURAL_BRAIN,
                     useNeuralPrediction = true,
                     isBrainTraining = false,
-                    brainTrainEpochCurrent = epochs * 5,
-                    brainTrainEpochTotal = epochs * 5,
+                    brainTrainEpochCurrent = targetTotalSteps,
+                    brainTrainEpochTotal = targetTotalSteps,
                     brainTrainLiveLoss = ensSnap.ensembleValLogLoss ?: ensSnap.primarySnapshot.lastLoss,
                     statusMessage = app.getString(
                         R.string.status_brain_trained_done,

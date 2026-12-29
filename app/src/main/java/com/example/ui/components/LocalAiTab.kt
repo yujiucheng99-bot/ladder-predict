@@ -65,6 +65,7 @@ import com.example.ai.OnDeviceLlmState
 import com.example.ai.OnDeviceModelPhase
 import com.example.capture.LiveCaptureState
 import com.example.domain.BacktestLabReport
+import com.example.domain.LadderPrototypeReport
 import com.example.domain.RngDiagnosticsReport
 import com.example.ui.theme.BallBlue
 import com.example.ui.theme.BallBlueBorder
@@ -92,6 +93,7 @@ fun LocalAiTab(
     onResetBrain: () -> Unit,
     backtestReport: BacktestLabReport?,
     rngDiagnostics: RngDiagnosticsReport?,
+    prototypeReport: LadderPrototypeReport? = null,
     liveCaptureState: LiveCaptureState,
     hasOverlayPermission: Boolean,
     onRequestOverlayPermission: () -> Unit,
@@ -133,10 +135,13 @@ fun LocalAiTab(
             onResetClick = onResetBrain
         )
 
-        // 2. 本地 8 模型样本外回测与校准实验室
+        // 2. 梯子原型底层双源解构（起点轨道 × 横线梯数 → 异或单/双）
+        LadderPrototypeCard(report = prototypeReport)
+
+        // 3. 本地 8 模型样本外回测与校准实验室
         BacktestLabCard(report = backtestReport)
 
-        // 3. 真·随机性统计体检（卡方 / 游程 / 自相关 / 条件熵）
+        // 4. 真·随机性统计体检（卡方 / 游程 / 自相关 / 条件熵）
         RngDiagnosticsCard(report = rngDiagnostics)
 
         // 4. 官方单应用实时屏幕读取（MediaProjection）自动喂养 AI

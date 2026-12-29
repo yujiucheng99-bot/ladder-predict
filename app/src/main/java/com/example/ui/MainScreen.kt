@@ -118,6 +118,7 @@ fun MainScreen(viewModel: MainViewModel) {
     val ensembleSnapshot by viewModel.ensembleSnapshot.collectAsStateWithLifecycle()
     val backtestReport by viewModel.backtestReport.collectAsStateWithLifecycle()
     val rngDiagnostics by viewModel.rngDiagnostics.collectAsStateWithLifecycle()
+    val prototypeReport by viewModel.prototypeReport.collectAsStateWithLifecycle()
     val liveCaptureState by viewModel.liveCaptureState.collectAsStateWithLifecycle()
     var showClearDialog by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
@@ -374,6 +375,7 @@ fun MainScreen(viewModel: MainViewModel) {
                             onResetBrain = { viewModel.resetNeuralBrain() },
                             backtestReport = backtestReport,
                             rngDiagnostics = rngDiagnostics,
+                            prototypeReport = prototypeReport,
                             liveCaptureState = liveCaptureState,
                             hasOverlayPermission = hasOverlayPermission,
                             onRequestOverlayPermission = { requestOverlayPermission() },

@@ -136,8 +136,11 @@ fun NeuralBrainCard(
                             text = if (ensembleSnapshot != null) {
                                 stringResource(
                                     R.string.brain_ensemble_subtitle,
+                                    ensembleSnapshot.memberCount,
                                     ensembleSnapshot.totalParameterCount,
-                                    String.format(Locale.US, "%.2f", ensembleSnapshot.optimalTemperature)
+                                    ensembleSnapshot.poolMode,
+                                    String.format(Locale.US, "%.2f", ensembleSnapshot.optimalTemperature),
+                                    ensembleSnapshot.shrinkagePercent
                                 )
                             } else {
                                 stringResource(
@@ -258,55 +261,91 @@ fun NeuralBrainCard(
                 }
             }
 
-            // 5 脑并行投票权重分布
+            // 15 脑（8 大家族）并行投票权重分布（3行 × 5列满格对称）
             if (ensembleSnapshot != null && ensembleSnapshot.memberStats.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
-                        text = stringResource(R.string.brain_ensemble_members_title),
+                        text = stringResource(
+                            R.string.brain_ensemble_members_title,
+                            ensembleSnapshot.memberCount,
+                            ensembleSnapshot.beatingRandomCount
+                        ),
                         fontSize = 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = InkSecondary
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        ensembleSnapshot.memberStats.forEach { m ->
-                            Surface(
-                                color = SoftSurface,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, HairlineBorder),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 5.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
+                    ensembleSnapshot.memberStats.chunked(5).forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            rowItems.forEach { m ->
+                                val beatsRandom = m.valLogLoss != null && m.valLogLoss < 1.3863f
+                                Surface(
+                                    color = if (beatsRandom) BallBlueSoft else SoftSurface,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (beatsRandom) BallBlueBorder else HairlineBorder
+                                    ),
+                                    modifier = Modifier.weight(1f)
                                 ) {
-                                    Text(
-                                        text = "${m.weightPercent}%",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = BallBlue,
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        text = m.name.take(2),
-                                        fontSize = 9.5.sp,
-                                        color = InkSecondary,
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        text = m.valLogLoss?.let { String.format(Locale.US, "%.2f", it) } ?: "—",
-                                        fontSize = 8.5.sp,
-                                        color = InkTertiary,
-                                        maxLines = 1
-                                    )
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 3.dp, vertical = 5.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text(
+                                            text = "${m.weightPercent}%",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = BallBlue,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = if (m.name.length > 3) m.name.take(2) else m.name,
+                                            fontSize = 8.5.sp,
+                                            color = InkSecondary,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = m.valLogLoss?.let { String.format(Locale.US, "%.2f", it) } ?: "—",
+                                            fontSize = 8.5.sp,
+                                            color = if (beatsRandom) BallBlue else InkTertiary,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
+                            }
+                            repeat((5 - rowItems.size).coerceAtLeast(0)) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
                         }
                     }
+
+                    val gainBits = ensembleSnapshot.infoGainBits
+                    val hasGain = gainBits != null && gainBits > 0f
+                    Surface(
+                        color = if (hasGain) BallBlueSoft else SoftSurface,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, if (hasGain) BallBlueBorder else HairlineBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.brain_ensemble_meta_summary,
+                                ensembleSnapshot.ensembleValLogLoss?.let { String.format(Locale.US, "%.3f", it) } ?: "—",
+                                gainBits?.let { String.format(Locale.US, "%+.3f", it) } ?: "—",
+                                ensembleSnapshot.poolMode
+                            ),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (hasGain) BallBlue else InkSecondary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
+
 
             // 训练中进度条
             if (isTraining) {

@@ -146,8 +146,23 @@
     <string name="lab_recent_dots_title">最近 %1$d 期虚拟验证（蓝点=命中）</string>
     <string name="lab_leaderboard_title">子模型样本外榜单（按命中率与 Log-Loss 排序）</string>
     <string name="lab_honest_note">说明：所有计算均在手机本地完成（无法调用外部云端训练服务器）。若开奖为真 RNG 随机，无论多强模型长期命中率都会在 25.0% 附近波动；Z-Score ≥ 1.96 仅代表短样本出现偏离，不保证未来命中。</string>
-    <string name="brain_ensemble_subtitle">5 脑并行异构集成 · 总参数 %1$d 个 · 温度 T=%2$s</string>
-    <string name="brain_ensemble_members_title">5 脑投票权重与样本外 Log-Loss（自动降权过拟合脑）</string>
+    <string name="brain_ensemble_subtitle">%1$d 脑 8 大家族 · %2$d 参数 · %3$s T=%4$s 收缩%5$d%%</string>
+    <string name="brain_ensemble_members_title">%1$d 脑 + 8 统计（23 路融合）· 优于随机基准 %2$d/%1$d</string>
+    <string name="brain_ensemble_info_gain_label">信息增益</string>
+    <string name="brain_ensemble_meta_summary">融合 Log-Loss：%1$s（随机线 1.39）· 信息增益 %2$s bits · %3$s</string>
+    <string name="proto_card_title">梯子原型底层架构解构</string>
+    <string name="proto_card_subtitle">双随机源还原 · 全量 %1$d 期（起点 × 横线 → 异或单/双）</string>
+    <string name="proto_need_more">录入满 12 期后自动解构底层通道</string>
+    <string name="proto_empty_hint">将每期彩球严格映射回梯子原型的两个潜在二元变量：「起点轨道（左/右）」与「横线数量（3/4条）」，检验两源偏置、耦合互信息与短周期伪随机规律。</string>
+    <string name="proto_node_start">起点轨道</string>
+    <string name="proto_node_xor">横线→异或</string>
+    <string name="proto_channel_start">起点通道（左/右）</string>
+    <string name="proto_channel_rung">横线通道（3/4条）</string>
+    <string name="proto_coupling_label">两源耦合检验</string>
+    <string name="proto_period_label">短周期伪随机扫描</string>
+    <string name="proto_no_cycle">未检出短周期</string>
+    <string name="proto_factor_dist_title">原型因子重建下期分布（已纳入 15 脑投票）</string>
+    <string name="proto_honest_note">说明：若游戏服务端使用真 CSPRNG / SHA-256 加密随机源，任何客户端都无法破解隐藏种子。本模块仅从公开开奖数据的双源结构上检测偏置、耦合与伪随机周期。</string>
     <string name="rng_diag_title">随机性统计体检</string>
     <string name="rng_diag_subtitle">全量 %1$d 期 · 卡方 / 游程 / 自相关 / 条件熵</string>
     <string name="rng_diag_need_more">录入满 20 期后自动体检</string>
