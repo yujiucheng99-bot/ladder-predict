@@ -9,6 +9,7 @@ import android.os.Build
 import android.util.Log
 import com.example.data.LadderOutcome
 import com.example.data.LadderRecord
+import com.example.recognition.MediaSliceHelper
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -179,57 +180,71 @@ class FirebaseAiRepository(
         onProgress: (processed: Int, total: Int) -> Unit
     ): AiBatchExtractionResult = withContext(Dispatchers.Default) {
         val collected = LinkedHashMap<String, LadderRecord>()
-        val chunks = uris.chunked(IMAGES_PER_REQUEST)
-        var processedImages = 0
+        var processedSources = 0
         var failedChunks = 0
         var lastError: String? = null
+        var abortCloud = false
 
-        for ((chunkIdx, chunkUris) in chunks.withIndex()) {
+        for (uri in uris) {
+            if (abortCloud) break
             currentCoroutineContext().ensureActive()
-            val bitmaps = mutableListOf<Bitmap>()
+            val isVideo = MediaSliceHelper.isVideoUri(context, uri)
+            val bitmaps = if (isVideo) {
+                MediaSliceHelper.extractVideoKeyframes(context, uri, TARGET_WIDTH_PX)
+            } else {
+                MediaSliceHelper.decodeImageSlices(context, uri, TARGET_WIDTH_PX)
+            }
+
             try {
-                for (uri in chunkUris) {
-                    decodeScaledBitmap(uri, TARGET_WIDTH_PX)?.let { bitmaps.add(it) }
-                }
-
-                if (bitmaps.isNotEmpty()) {
-                    val prompt = content {
-                        text("请识别以下 ${bitmaps.size} 张截图中的所有有效开奖结果卡片，提取每期的期号、完整日期时间与图形编码（BLUE_3/RED_3/BLUE_4/RED_4）。规则页或投注页请忽略。")
-                        bitmaps.forEach { bmp -> image(bmp) }
-                    }
-
-                    val rawJson = runWithFallback(
-                        primary = primaryExtractionModel,
-                        fallback = fallbackExtractionModel
-                    ) { model ->
-                        val buffer = StringBuilder()
-                        model.generateContentStream(prompt).collect { chunk ->
-                            buffer.append(chunk.text.orEmpty())
+                val chunks = bitmaps.chunked(IMAGES_PER_REQUEST)
+                for ((chunkIdx, chunkBitmaps) in chunks.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    try {
+                        val prompt = content {
+                            text("请识别以下 ${chunkBitmaps.size} 张截图/视频帧中的所有有效开奖结果卡片，提取每期的期号、完整日期时间与图形编码（BLUE_3/RED_3/BLUE_4/RED_4）。规则页或投注页请忽略。")
+                            chunkBitmaps.forEach { bmp -> image(bmp) }
                         }
-                        buffer.toString()
-                    }
 
-                    if (rawJson.isNotBlank()) {
-                        val parsed = parseExtractionJson(rawJson, "Gemini视觉#${chunkIdx + 1}")
-                        for (record in parsed) {
-                            collected[record.recordKey] = record
+                        val rawJson = runWithFallback(
+                            primary = primaryExtractionModel,
+                            fallback = fallbackExtractionModel
+                        ) { model ->
+                            val buffer = StringBuilder()
+                            model.generateContentStream(prompt).collect { chunk ->
+                                buffer.append(chunk.text.orEmpty())
+                            }
+                            buffer.toString()
+                        }
+
+                        if (rawJson.isNotBlank()) {
+                            val tag = if (isVideo) "Gemini视频#${chunkIdx + 1}" else "Gemini视觉#${chunkIdx + 1}"
+                            val parsed = parseExtractionJson(rawJson, tag)
+                            for (record in parsed) {
+                                collected[record.recordKey] = record
+                            }
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        Log.e(TAG, "Cloud extraction timed out for chunk $chunkIdx", e)
+                        failedChunks++
+                        lastError = "云端 AI 识别超时，请稍后重试或减少单次上传数量"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Cloud extraction failed for chunk $chunkIdx", e)
+                        failedChunks++
+                        lastError = e.localizedMessage ?: "云端 AI 视觉识别失败"
+                        if (!isTransientAiFailure(e)) {
+                            abortCloud = true
+                            break
                         }
                     }
                 }
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Screenshot extraction timed out for chunk $chunkIdx", e)
-                failedChunks++
-                lastError = "云端 AI 识别超时，请稍后重试或减少单次上传数量"
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Screenshot extraction failed for chunk $chunkIdx", e)
-                failedChunks++
-                lastError = e.localizedMessage ?: "云端 AI 视觉识别失败"
             } finally {
-                bitmaps.forEach { it.recycle() }
-                processedImages += chunkUris.size
-                onProgress(processedImages, uris.size)
+                bitmaps.forEach { bmp ->
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+                processedSources++
+                onProgress(processedSources, uris.size)
             }
         }
 

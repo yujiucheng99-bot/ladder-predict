@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -13,6 +14,8 @@ import com.example.ai.ModelSource
 import com.example.ai.NeuralBrainSnapshot
 import com.example.ai.OnDeviceLlmManager
 import com.example.ai.OnDeviceLlmState
+import com.example.capture.LiveCaptureState
+import com.example.capture.ScreenCaptureService
 import com.example.data.LadderDatabase
 import com.example.data.LadderOutcome
 import com.example.data.LadderRecord
@@ -83,8 +86,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val llmState: StateFlow<OnDeviceLlmState> = onDeviceLlm.state
     private val _brainSnapshot = MutableStateFlow(neuralBrain.getSnapshot())
     val brainSnapshot: StateFlow<NeuralBrainSnapshot> = _brainSnapshot.asStateFlow()
+    val liveCaptureState: StateFlow<LiveCaptureState> = ScreenCaptureService.state
 
     init {
+        viewModelScope.launch {
+            ScreenCaptureService.state.collect { capture ->
+                if (capture.sessionAddedCount > 0) {
+                    val allSaved = repository.allRecordsChronological.first()
+                    neuralBrain.reloadFromDisk()
+                    _brainSnapshot.value = neuralBrain.getSnapshot()
+                    if (_uiState.value.useNeuralPrediction && allSaved.isNotEmpty()) {
+                        val pred = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                            neuralBrain.predictWithBrain(allSaved)
+                        }
+                        _uiState.update { it.copy(prediction = pred) }
+                    }
+                }
+            }
+        }
         viewModelScope.launch {
             repository.allRecordsChronological
                 .map { records ->
@@ -525,6 +544,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             BrainTrainingOutcome(snapshot = neuralBrain.getSnapshot(), epochsRan = 0)
         }
+    }
+
+    fun startLiveCapture(resultCode: Int, data: Intent) {
+        ScreenCaptureService.start(getApplication(), resultCode, data)
+    }
+
+    fun stopLiveCapture() {
+        ScreenCaptureService.stop(getApplication())
     }
 
     fun downloadQwenModel(source: ModelSource) {

@@ -1,5 +1,12 @@
 package com.example.ui
 
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -68,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -75,8 +83,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.capture.ScreenCaptureService
 import com.example.data.LadderOutcome
 import com.example.data.LadderRecord
 import com.example.domain.OutcomeProbability
@@ -100,16 +111,77 @@ import com.example.ui.theme.TrackBackground
 
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
+    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val llmState by viewModel.llmState.collectAsStateWithLifecycle()
     val brainSnapshot by viewModel.brainSnapshot.collectAsStateWithLifecycle()
+    val liveCaptureState by viewModel.liveCaptureState.collectAsStateWithLifecycle()
     var showClearDialog by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
     var showAiInfoDialog by remember { mutableStateOf(false) }
+    var hasOverlayPermission by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+        )
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+        if (granted && !hasOverlayPermission && liveCaptureState.isCapturing) {
+            ScreenCaptureService.refreshOverlay(context)
+        }
+        hasOverlayPermission = granted
+    }
+
+    fun requestOverlayPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+            runCatching { context.startActivity(intent) }
+                .onFailure {
+                    runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)) }
+                }
+        }
+    }
 
     // 从二级页面按系统返回键回到「预测」首页
     BackHandler(enabled = uiState.activeTab != AppTab.PREDICT) {
         viewModel.selectTab(AppTab.PREDICT)
+    }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            viewModel.startLiveCapture(result.resultCode, data)
+        }
+    }
+
+    fun launchSingleAppCaptureDialog() {
+        runCatching {
+            val mgr = context.getSystemService(MediaProjectionManager::class.java)
+            mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+        }.onFailure {
+            viewModel.reportPickerError()
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        // 无论通知权限是否允许，都继续拉起官方单应用屏幕共享选择弹窗
+        launchSingleAppCaptureDialog()
+    }
+
+    fun requestLiveCapture() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            launchSingleAppCaptureDialog()
+        }
     }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -122,7 +194,7 @@ fun MainScreen(viewModel: MainViewModel) {
     }
 
     val fallbackPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetMultipleContents()
+        contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
             viewModel.selectTab(AppTab.PREDICT)
@@ -141,16 +213,16 @@ fun MainScreen(viewModel: MainViewModel) {
     fun launchPrimaryPicker() {
         runCatching {
             photoPickerLauncher.launch(
-                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
             )
         }.onFailure {
-            runCatching { fallbackPickerLauncher.launch("image/*") }
+            runCatching { fallbackPickerLauncher.launch(arrayOf("image/*", "video/*")) }
                 .onFailure { viewModel.reportPickerError() }
         }
     }
 
     fun launchFallbackPicker() {
-        runCatching { fallbackPickerLauncher.launch("image/*") }
+        runCatching { fallbackPickerLauncher.launch(arrayOf("image/*", "video/*")) }
             .onFailure { viewModel.reportPickerError() }
     }
 
@@ -296,6 +368,12 @@ fun MainScreen(viewModel: MainViewModel) {
                             brainTrainLiveLoss = uiState.brainTrainLiveLoss,
                             onTrainBrain = { viewModel.trainNeuralBrain(it) },
                             onResetBrain = { viewModel.resetNeuralBrain() },
+                            liveCaptureState = liveCaptureState,
+                            hasOverlayPermission = hasOverlayPermission,
+                            onRequestOverlayPermission = { requestOverlayPermission() },
+                            onReshowOverlay = { ScreenCaptureService.refreshOverlay(context) },
+                            onStartLiveCapture = { requestLiveCapture() },
+                            onStopLiveCapture = { viewModel.stopLiveCapture() },
                             llmState = llmState,
                             totalRecords = uiState.prediction.totalRecords,
                             onDownloadModel = { viewModel.downloadQwenModel(it) },

@@ -62,6 +62,7 @@ import com.example.ai.NeuralBrainSnapshot
 import com.example.ai.OnDeviceLlmManager
 import com.example.ai.OnDeviceLlmState
 import com.example.ai.OnDeviceModelPhase
+import com.example.capture.LiveCaptureState
 import com.example.ui.theme.BallBlue
 import com.example.ui.theme.BallBlueBorder
 import com.example.ui.theme.BallBlueSoft
@@ -85,6 +86,12 @@ fun LocalAiTab(
     brainTrainLiveLoss: Float?,
     onTrainBrain: (Int) -> Unit,
     onResetBrain: () -> Unit,
+    liveCaptureState: LiveCaptureState,
+    hasOverlayPermission: Boolean,
+    onRequestOverlayPermission: () -> Unit,
+    onReshowOverlay: () -> Unit,
+    onStartLiveCapture: () -> Unit,
+    onStopLiveCapture: () -> Unit,
     llmState: OnDeviceLlmState,
     totalRecords: Int,
     onDownloadModel: (ModelSource) -> Unit,
@@ -117,6 +124,16 @@ fun LocalAiTab(
             liveLoss = brainTrainLiveLoss,
             onTrainClick = onTrainBrain,
             onResetClick = onResetBrain
+        )
+
+        // 2. 官方单应用实时屏幕读取（MediaProjection）自动喂养 AI
+        LiveCaptureCard(
+            captureState = liveCaptureState,
+            hasOverlayPermission = hasOverlayPermission,
+            onRequestOverlayPermission = onRequestOverlayPermission,
+            onReshowOverlay = onReshowOverlay,
+            onStartClick = onStartLiveCapture,
+            onStopClick = onStopLiveCapture
         )
 
         Spacer(modifier = Modifier.height(4.dp))

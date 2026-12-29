@@ -183,6 +183,9 @@ class LadderNeuralBrain(
     }
 
     @Synchronized
+    fun reloadFromDisk(): Boolean = loadFromDisk()
+
+    @Synchronized
     fun getSnapshot(): NeuralBrainSnapshot {
         val level = computeLevel(totalTrainedEpochs, trainedRecordCount)
         return NeuralBrainSnapshot(

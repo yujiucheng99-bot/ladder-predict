@@ -91,14 +91,45 @@ class LocalScreenshotRecognizer(private val context: Context) {
         runCatching { recognizer.close() }
     }
 
-    private suspend fun parseSingle(uri: Uri, batchIndex: Int): List<LadderRecord> {
-        val bitmap = decodeSoftwareBitmap(uri, TARGET_WIDTH_PX) ?: return emptyList()
-        return try {
+    /**
+     * 供实时屏幕读取服务（MediaProjection）直接复用，对单帧 Bitmap 执行 OCR 与彩球识别。
+     * 调用方负责管理传入 bitmap 的回收生命周期。
+     */
+    suspend fun parseBitmap(bitmap: Bitmap, sourceTag: String): List<LadderRecord> =
+        withContext(Dispatchers.Default) {
+            if (bitmap.isRecycled || bitmap.width <= 16 || bitmap.height <= 16) {
+                return@withContext emptyList()
+            }
             val visionText = recognizeText(bitmap)
-            extractRecordsFromBitmap(bitmap, visionText, "本地识别#${batchIndex + 1}")
-        } finally {
-            bitmap.recycle()
+            extractRecordsFromBitmap(bitmap, visionText, sourceTag)
         }
+
+    private suspend fun parseSingle(uri: Uri, batchIndex: Int): List<LadderRecord> {
+        val isVideo = MediaSliceHelper.isVideoUri(context, uri)
+        val tagPrefix = if (isVideo) "录屏识别#${batchIndex + 1}" else "本地识别#${batchIndex + 1}"
+        val collected = LinkedHashMap<String, LadderRecord>()
+
+        val ok = if (isVideo) {
+            MediaSliceHelper.forEachVideoKeyframe(context, uri, TARGET_WIDTH_PX) { idx, total, bitmap ->
+                val visionText = recognizeText(bitmap)
+                val label = if (total > 1) "$tagPrefix-${idx + 1}" else tagPrefix
+                val extracted = extractRecordsFromBitmap(bitmap, visionText, label)
+                for (rec in extracted) {
+                    collected[rec.recordKey] = rec
+                }
+            }
+        } else {
+            MediaSliceHelper.forEachImageSlice(context, uri, TARGET_WIDTH_PX) { idx, total, bitmap ->
+                val visionText = recognizeText(bitmap)
+                val label = if (total > 1) "$tagPrefix-${idx + 1}" else tagPrefix
+                val extracted = extractRecordsFromBitmap(bitmap, visionText, label)
+                for (rec in extracted) {
+                    collected[rec.recordKey] = rec
+                }
+            }
+        }
+
+        return if (ok) collected.values.toList() else emptyList()
     }
 
     private suspend fun recognizeText(bitmap: Bitmap): Text =
@@ -278,7 +309,7 @@ class LocalScreenshotRecognizer(private val context: Context) {
             }
         }
 
-        val minBallPixels = max(160, (width * height * 0.015f).toInt())
+        val minBallPixels = max(120, (width * height * 0.012f).toInt())
         val isBlue: Boolean
         val cx: Float
         val cy: Float
