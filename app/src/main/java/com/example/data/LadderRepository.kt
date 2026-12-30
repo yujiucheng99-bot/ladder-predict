@@ -5,7 +5,11 @@ import kotlinx.coroutines.flow.Flow
 data class BatchSaveResult(
     val addedCount: Int,
     val duplicateCount: Int,
-    val totalCount: Int
+    val totalCount: Int,
+    val rejectedCount: Int = 0,
+    val conflictCount: Int = 0,
+    val invalidCount: Int = 0,
+    val gapCount: Int = 0
 )
 
 class LadderRepository(
@@ -17,18 +21,37 @@ class LadderRepository(
     suspend fun saveBatchDeduplicated(incoming: List<LadderRecord>): BatchSaveResult {
         if (incoming.isEmpty()) {
             val existingCount = dao.getAllKeys().size
-            return BatchSaveResult(addedCount = 0, duplicateCount = 0, totalCount = existingCount)
+            return BatchSaveResult(
+                addedCount = 0,
+                duplicateCount = 0,
+                totalCount = existingCount
+            )
         }
 
-        // 先对本批内部按 recordKey 去重，保留时间/期号更完整的一条
+        val sanitized = RecordSanitizer.sanitize(incoming)
+
+        if (sanitized.accepted.isEmpty()) {
+            val existingCount = dao.getAllKeys().size
+            return BatchSaveResult(
+                addedCount = 0,
+                duplicateCount = 0,
+                totalCount = existingCount,
+                rejectedCount = sanitized.rejected.size,
+                conflictCount = sanitized.conflictCount,
+                invalidCount = sanitized.invalidCount,
+                gapCount = sanitized.gapCount
+            )
+        }
+
         val uniqueIncoming = LinkedHashMap<String, LadderRecord>()
-        for (record in incoming) {
+        for (record in sanitized.accepted) {
             uniqueIncoming[record.recordKey] = record
         }
 
         val existingKeys = dao.getAllKeys().toHashSet()
         var added = 0
         var duplicates = 0
+
         for (key in uniqueIncoming.keys) {
             if (existingKeys.contains(key)) {
                 duplicates++
@@ -38,16 +61,24 @@ class LadderRepository(
         }
 
         dao.upsertAll(uniqueIncoming.values.toList())
+
         val total = existingKeys.size + added
+
         return BatchSaveResult(
             addedCount = added,
             duplicateCount = duplicates,
-            totalCount = total
+            totalCount = total,
+            rejectedCount = sanitized.rejected.size,
+            conflictCount = sanitized.conflictCount,
+            invalidCount = sanitized.invalidCount,
+            gapCount = sanitized.gapCount
         )
     }
 
     suspend fun saveSingle(record: LadderRecord): Int {
-        dao.upsert(record)
+        val result = RecordSanitizer.sanitize(listOf(record))
+        val accepted = result.accepted.firstOrNull() ?: return dao.getAllKeys().size
+        dao.upsert(accepted)
         return dao.getAllKeys().size
     }
 
